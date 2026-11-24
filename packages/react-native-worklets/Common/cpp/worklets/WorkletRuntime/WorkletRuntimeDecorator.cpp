@@ -97,6 +97,12 @@ void WorkletRuntimeDecorator::decorate(
 
   rt.global().setProperty(rt, "__workletsModuleProxy", std::move(jsiWorkletsModuleProxy));
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  rt.global().setProperty(rt, "__workletsRustPrototype", true);
+#else
+  rt.global().setProperty(rt, "__workletsRustPrototype", false);
+#endif
+
 #ifndef NDEBUG
   auto evalWithSourceUrl =
       [](jsi::Runtime &rt, const jsi::Value &thisValue, const jsi::Value *args, size_t count) -> jsi::Value {

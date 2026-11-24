@@ -4,6 +4,32 @@
 #include <thread>
 
 namespace worklets {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+void SynchronizableAccess::getBlockingBefore() {
+  worklets_rust_access_enter(rustAccess_, 0);
+}
+void SynchronizableAccess::getBlockingAfter() {
+  worklets_rust_access_leave(rustAccess_, 0);
+}
+void SynchronizableAccess::setDirtyBefore() {
+  worklets_rust_access_enter(rustAccess_, 1);
+}
+void SynchronizableAccess::setDirtyAfter() {
+  worklets_rust_access_leave(rustAccess_, 1);
+}
+void SynchronizableAccess::setBlockingBefore() {
+  worklets_rust_access_enter(rustAccess_, 2);
+}
+void SynchronizableAccess::setBlockingAfter() {
+  worklets_rust_access_leave(rustAccess_, 2);
+}
+void SynchronizableAccess::lock() {
+  worklets_rust_access_enter(rustAccess_, 3);
+}
+void SynchronizableAccess::unlock() {
+  worklets_rust_access_leave(rustAccess_, 3);
+}
+#else
 void SynchronizableAccess::getBlockingBefore() {
   std::unique_lock<std::mutex> lock(accessLock_);
   queue_.wait(lock, [this]() {
@@ -72,5 +98,7 @@ void SynchronizableAccess::unlock() {
   imperativeOwner_ = {};
   queue_.notify_all();
 }
+
+#endif
 
 } // namespace worklets

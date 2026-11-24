@@ -168,7 +168,7 @@ void WorkletRuntime::init(const std::shared_ptr<JSIWorkletsModuleProxy> &jsiWork
 
   if constexpr (StaticFeatureFlags::getFlag("RUNTIME_TEST_FLAG")) {
     jsi_utils::installJsiFunction(rt, "__getRootTaskId", [taskState = taskState_](jsi::Runtime &) {
-      return jsi::Value(static_cast<double>(taskState->rootTaskId));
+      return jsi::Value(static_cast<double>(taskState->rootTaskId()));
     });
   }
 

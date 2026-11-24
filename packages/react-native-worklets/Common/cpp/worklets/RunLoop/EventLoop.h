@@ -11,10 +11,23 @@
 #include <string>
 #include <vector>
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+struct WorkletsRustTimers;
+#endif
+
 using namespace facebook;
 
 namespace worklets {
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+struct TimeoutsQueueState {
+  TimeoutsQueueState();
+  ~TimeoutsQueueState();
+  TimeoutsQueueState(const TimeoutsQueueState &) = delete;
+  TimeoutsQueueState &operator=(const TimeoutsQueueState &) = delete;
+  WorkletsRustTimers *timers;
+};
+#else
 struct Timeout {
   std::function<void(jsi::Runtime &rt)> callback;
   int64_t targetTime;
@@ -29,6 +42,8 @@ struct TimeoutsQueueState {
   std::condition_variable cv;
   std::vector<Timeout> queue;
 };
+
+#endif
 
 class EventLoop : public std::enable_shared_from_this<EventLoop> {
  public:

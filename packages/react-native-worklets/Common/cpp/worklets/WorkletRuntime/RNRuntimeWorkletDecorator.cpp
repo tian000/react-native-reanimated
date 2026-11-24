@@ -47,6 +47,12 @@ void RNRuntimeWorkletDecorator::decorate(
 
   rnRuntime.global().setProperty(rnRuntime, "__workletsModuleProxy", std::move(jsiWorkletsModuleProxy));
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  rnRuntime.global().setProperty(rnRuntime, "__workletsRustPrototype", true);
+#else
+  rnRuntime.global().setProperty(rnRuntime, "__workletsRustPrototype", false);
+#endif
+
   setRNRuntimeIdentity(rnRuntime, rnRuntimeStatus);
 
 #ifndef NDEBUG

@@ -4,6 +4,10 @@
 #include <worklets/Tools/UIScheduler.h>
 #include <worklets/WorkletRuntime/RuntimeData.h>
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+#include <worklets/Rust/RustRegistry.h>
+#endif
+
 #include <atomic>
 #include <concepts>
 #include <cstddef>
@@ -62,8 +66,13 @@ class RuntimeManager : public std::enable_shared_from_this<RuntimeManager> {
 
   template <std::invocable<bool> TFn>
   void runWhileRuntimeLocked(RuntimeData::RuntimeId runtimeId, TFn &&fn) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+    auto lock = registry_.read();
+    std::forward<TFn>(fn)(lock.contains(runtimeId));
+#else
     std::shared_lock lock(weakRuntimesMutex_);
     std::forward<TFn>(fn)(weakRuntimes_.contains(runtimeId));
+#endif
   }
 
  private:
@@ -80,17 +89,23 @@ class RuntimeManager : public std::enable_shared_from_this<RuntimeManager> {
 #ifndef NDEBUG
   void loadModuleUpdates(const std::shared_ptr<WorkletRuntime> &workletRuntime);
 
+#if !defined(WORKLETS_RUST_PROTOTYPE) || !WORKLETS_RUST_PROTOTYPE
   struct ModuleUpdate {
     std::string sourceUrl;
     std::string code;
   };
+#endif
 #endif // NDEBUG
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  RustRegistry registry_{RuntimeData::uiRuntimeId + 1};
+#else
   std::atomic_uint64_t nextRuntimeId_{RuntimeData::uiRuntimeId + 1};
   std::map<uint64_t, std::weak_ptr<WorkletRuntime>> weakRuntimes_;
   std::shared_mutex weakRuntimesMutex_;
+#endif
   std::mutex runtimeReadyMutex_;
-#ifndef NDEBUG
+#if !defined(NDEBUG) && (!defined(WORKLETS_RUST_PROTOTYPE) || !WORKLETS_RUST_PROTOTYPE)
   std::vector<ModuleUpdate> moduleUpdates_;
 #endif // NDEBUG
 };

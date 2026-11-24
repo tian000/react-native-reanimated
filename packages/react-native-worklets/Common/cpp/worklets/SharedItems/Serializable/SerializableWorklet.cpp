@@ -11,9 +11,7 @@ using namespace facebook;
 namespace worklets {
 
 jsi::Value SerializableWorklet::toJSValue(jsi::Runtime &rt) {
-  react_native_assert(
-      std::any_of(data_.cbegin(), data_.cend(), [](const auto &item) { return item.first == "__workletHash"; }) &&
-      "SerializableWorklet doesn't have `__workletHash` property");
+  react_native_assert(hasProperty("__workletHash") && "SerializableWorklet doesn't have `__workletHash` property");
   jsi::Value obj = SerializableObject::toJSValue(rt);
   return getValueUnpacker(rt).call(rt, obj, jsi::String::createFromAscii(rt, "Worklet"));
 }

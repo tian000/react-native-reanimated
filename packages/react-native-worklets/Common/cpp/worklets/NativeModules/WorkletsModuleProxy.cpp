@@ -48,6 +48,18 @@ WorkletsModuleProxy::WorkletsModuleProxy(
       uiRuntimeStarted_(false) {}
 
 void WorkletsModuleProxy::startUIRuntimeInBundleModeAOT(const BundleModeConfig &bundleModeConfig) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  switch (worklets_rust_startup_validate_aot(bundleModeConfig.enabled, bool(rnRuntimeProxy_), uiRuntimeStarted_)) {
+    case 1:
+      throw std::runtime_error("[Worklets] startUIRuntimeInBundleModeAOT requires Bundle Mode.");
+    case 2:
+      throw std::runtime_error("[Worklets] startUIRuntimeInBundleModeAOT must be called before attachToRNRuntime.");
+    case 3:
+      throw std::runtime_error("[Worklets] The UI Worklet Runtime was already started.");
+    default:
+      break;
+  }
+#else
   if (!bundleModeConfig.enabled) [[unlikely]] {
     throw std::runtime_error("[Worklets] startUIRuntimeInBundleModeAOT requires Bundle Mode.");
   }
@@ -57,6 +69,8 @@ void WorkletsModuleProxy::startUIRuntimeInBundleModeAOT(const BundleModeConfig &
   if (uiRuntimeStarted_) [[unlikely]] {
     throw std::runtime_error("[Worklets] The UI Worklet Runtime was already started.");
   }
+
+#endif
 
   bundleModeConfig_ = bundleModeConfig;
   startUIRuntime(std::make_shared<JSIWorkletsModuleProxy>(
@@ -77,6 +91,20 @@ void WorkletsModuleProxy::attachToRNRuntime(
     jsi::Runtime &rnRuntime,
     const std::optional<BundleModeConfig> &bundleModeConfig) {
   react_native_assert(jsScheduler_->canInvokeSyncOnJS() && "attachToRNRuntime must be called on the JS thread");
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  switch (
+      worklets_rust_startup_validate_attach(bool(rnRuntimeProxy_), uiRuntimeStarted_, bundleModeConfig.has_value())) {
+    case 1:
+      throw std::runtime_error("[Worklets] WorkletsModuleProxy is already attached to the RN runtime.");
+    case 2:
+      throw std::runtime_error("[Worklets] The Bundle Mode config was already set by startUIRuntimeInBundleModeAOT.");
+    case 3:
+      throw std::runtime_error(
+          "[Worklets] attachToRNRuntime requires a Bundle Mode config unless startUIRuntimeInBundleModeAOT was called.");
+    default:
+      break;
+  }
+#else
   if (rnRuntimeProxy_) [[unlikely]] {
     throw std::runtime_error("[Worklets] WorkletsModuleProxy is already attached to the RN runtime.");
   }
@@ -87,6 +115,8 @@ void WorkletsModuleProxy::attachToRNRuntime(
     throw std::runtime_error(
         "[Worklets] attachToRNRuntime requires a Bundle Mode config unless startUIRuntimeInBundleModeAOT was called.");
   }
+
+#endif
 
   if (bundleModeConfig.has_value()) {
     bundleModeConfig_ = *bundleModeConfig;

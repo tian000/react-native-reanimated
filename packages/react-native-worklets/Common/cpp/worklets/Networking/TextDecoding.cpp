@@ -3,6 +3,53 @@
 #include <algorithm>
 #include <cctype>
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+#include <worklets_rust_text.h>
+#include <memory>
+#include <stdexcept>
+namespace worklets::text {
+namespace {
+struct TextDeleter {
+  void operator()(WorkletsRustDecodedText *text) const noexcept {
+    worklets_rust_text_release(text);
+  }
+};
+std::string takeText(WorkletsRustDecodedText *raw) {
+  const std::unique_ptr<WorkletsRustDecodedText, TextDeleter> text(raw);
+  if (!text) {
+    throw std::invalid_argument("[Worklets] Invalid Rust text input.");
+  }
+  return std::string(
+      reinterpret_cast<const char *>(worklets_rust_text_data(text.get())), worklets_rust_text_len(text.get()));
+}
+uint8_t lowerByte(uint8_t byte) noexcept {
+  return static_cast<uint8_t>(std::tolower(byte));
+}
+} // namespace
+std::string normalizeEncodingLabel(std::string label) {
+  return takeText(
+      worklets_rust_text_normalize(reinterpret_cast<const uint8_t *>(label.data()), label.size(), lowerByte));
+}
+bool isUtf8Label(const std::string &label) {
+  return worklets_rust_text_is_utf8_label(reinterpret_cast<const uint8_t *>(label.data()), label.size()) != 0;
+}
+bool isWindows1252Label(const std::string &label) {
+  return worklets_rust_text_is_windows1252_label(reinterpret_cast<const uint8_t *>(label.data()), label.size()) != 0;
+}
+std::string decodeUtf8(const uint8_t *data, size_t size) {
+  return takeText(worklets_rust_text_decode(data, size, 1));
+}
+std::string decodeUtf16(const uint8_t *data, size_t size, bool littleEndian) {
+  return takeText(worklets_rust_text_decode(data, size, littleEndian ? 2 : 3));
+}
+std::string decodeWindows1252(const uint8_t *data, size_t size) {
+  return takeText(worklets_rust_text_decode(data, size, 4));
+}
+std::string toValidUtf8(const std::string &value) {
+  return decodeUtf8(reinterpret_cast<const uint8_t *>(value.data()), value.size());
+}
+} // namespace worklets::text
+#else
 namespace worklets::text {
 
 namespace {
@@ -187,3 +234,5 @@ std::string toValidUtf8(const std::string &value) {
 }
 
 } // namespace worklets::text
+
+#endif

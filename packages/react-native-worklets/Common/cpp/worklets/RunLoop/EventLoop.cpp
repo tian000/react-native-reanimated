@@ -1,5 +1,9 @@
 #include <worklets/RunLoop/EventLoop.h>
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+#include <worklets_rust_timers.h>
+#endif
+
 #include <memory>
 #include <string>
 #include <thread>
@@ -7,6 +11,24 @@
 #include <vector>
 
 namespace worklets {
+
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+TimeoutsQueueState::TimeoutsQueueState() : timers(worklets_rust_timers_new()) {}
+TimeoutsQueueState::~TimeoutsQueueState() {
+  worklets_rust_timers_release(timers);
+}
+namespace {
+using TimerCallback = std::function<void(jsi::Runtime &)>;
+void dropTimerCallback(uintptr_t context) noexcept {
+  delete reinterpret_cast<TimerCallback *>(context);
+}
+struct TimerBatchDeleter {
+  void operator()(WorkletsRustTimerBatch *batch) const {
+    worklets_rust_timer_batch_release(batch);
+  }
+};
+} // namespace
+#endif
 
 EventLoop::EventLoop(
     const std::string &name,
@@ -24,12 +46,18 @@ EventLoop::EventLoop(
       name_(name) {}
 
 EventLoop::~EventLoop() {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  // Pin shared state through synchronous foreign destructors/reentrancy.
+  const auto state = timeoutsQueueState_;
+  worklets_rust_timers_stop(state->timers);
+#else
   {
     std::unique_lock<std::mutex> lock(timeoutsQueueState_->mutex);
     timeoutsQueueState_->running = false;
     timeoutsQueueState_->queue = {};
   }
   timeoutsQueueState_->cv.notify_all();
+#endif
 }
 
 void EventLoop::run() {
@@ -38,6 +66,23 @@ void EventLoop::run() {
 #if __APPLE__
     pthread_setname_np(threadName.c_str());
 #endif
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+    for (;;) {
+      std::unique_ptr<WorkletsRustTimerBatch, TimerBatchDeleter> batch(worklets_rust_timers_wait(state->timers));
+      if (!batch) {
+        return;
+      }
+      // Match the original extracted-jobs vector: one EventLoop lifetime pin
+      // for the entire due batch, no Rust frame while C++ hands jobs off.
+      if (auto strongThis = weakThis.lock()) {
+        WorkletsRustTimer timer{};
+        while (worklets_rust_timer_batch_pop(batch.get(), &timer) == 1) {
+          std::unique_ptr<TimerCallback> job(reinterpret_cast<TimerCallback *>(timer.context));
+          strongThis->pushTask(std::move(*job));
+        }
+      }
+    }
+#else
     while (state->running) {
       std::unique_lock<std::mutex> lock(state->mutex);
 
@@ -77,6 +122,7 @@ void EventLoop::run() {
         }
       }
     }
+#endif
   });
 #ifdef ANDROID
   pthread_setname_np(thread.native_handle(), threadName.c_str());
@@ -93,21 +139,34 @@ void EventLoop::pushTask(std::function<void(jsi::Runtime &rt)> &&job) {
        job = std::move(job)] {
         if (auto runtime = weakRuntime.lock()) {
           std::unique_lock lock(*runtimeMutex);
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+          if (worklets_rust_timers_running(state->timers) != 1) [[unlikely]] {
+#else
           if (!state->running) [[unlikely]] {
+#endif
             return;
           }
-          taskState->rootTaskRunning = true;
-          taskState->rootTaskId++;
-          job(*runtime);
-          runtime->drainMicrotasks();
-          taskState->microtaskCheckpointRequested = false;
-          taskState->rootTaskRunning = false;
+          taskState->beginEventTask();
+          try {
+            job(*runtime);
+            runtime->drainMicrotasks();
+          } catch (...) {
+            // Restore task bookkeeping before releasing the runtime lock,
+            // including when the microtask checkpoint itself throws.
+            taskState->finishRootTask();
+            throw;
+          }
+          taskState->finishRootTask();
         }
       },
       abortToken_);
 }
 
 void EventLoop::abortPending() {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  const auto state = timeoutsQueueState_;
+  worklets_rust_timers_stop(state->timers);
+#else
   std::vector<Timeout> pendingTimeouts;
   {
     std::unique_lock<std::mutex> lock(timeoutsQueueState_->mutex);
@@ -115,9 +174,16 @@ void EventLoop::abortPending() {
     std::swap(pendingTimeouts, timeoutsQueueState_->queue);
   }
   timeoutsQueueState_->cv.notify_all();
+#endif
 }
 
 void EventLoop::pushTimeout(std::function<void(jsi::Runtime &rt)> &&job, int64_t delay) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  const auto state = timeoutsQueueState_;
+  auto callback = std::make_unique<TimerCallback>(std::move(job));
+  const WorkletsRustTimer timer{reinterpret_cast<uintptr_t>(callback.release()), dropTimerCallback};
+  worklets_rust_timers_push(state->timers, timer, delay);
+#else
   {
     std::unique_lock<std::mutex> lock(timeoutsQueueState_->mutex);
     if (!timeoutsQueueState_->running) {
@@ -130,6 +196,7 @@ void EventLoop::pushTimeout(std::function<void(jsi::Runtime &rt)> &&job, int64_t
     queue.insert(it, timeout);
   }
   timeoutsQueueState_->cv.notify_one();
+#endif
 }
 
 int64_t EventLoop::getCurrentTimeInMs() {

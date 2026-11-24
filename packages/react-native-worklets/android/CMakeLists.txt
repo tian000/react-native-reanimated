@@ -61,6 +61,14 @@ target_compile_options(
 
 include("${REACT_NATIVE_DIR}/ReactCommon/cmake-utils/react-native-flags.cmake")
 target_compile_reactnative_options(worklets PUBLIC)
+option(WORKLETS_CPP_O3 "Experimental Worklets-only release C++ O3" OFF)
+if(WORKLETS_CPP_O3)
+  target_compile_options(
+    worklets
+    PRIVATE
+      "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:-O3>"
+  )
+endif()
 # Acknowledge framework-tier APIs when the app opts into RN_STRICT_API.
 target_compile_definitions(worklets PRIVATE RN_ALLOW_FRAMEWORKS)
 
@@ -87,6 +95,48 @@ target_link_libraries(worklets android log ReactAndroid::reactnative
                       ReactAndroid::jsi fbjni::fbjni)
 
 target_link_libraries(worklets hermes-engine::hermesvm)
+
+option(WORKLETS_RUST_PROTOTYPE "Build the experimental Rust runtime" OFF)
+if(WORKLETS_RUST_PROTOTYPE)
+  find_program(WORKLETS_BASH_EXECUTABLE bash)
+  if(NOT WORKLETS_BASH_EXECUTABLE)
+    message(FATAL_ERROR "[Worklets Rust] bash is required for prototype builds")
+  endif()
+  set(WORKLETS_RUST_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-runtime")
+  set(WORKLETS_RUST_ARCHIVE
+      "${WORKLETS_RUST_OUTPUT_DIR}/libworklets_rust_runtime.a")
+  # The legacy NDK toolchain sets CMAKE_SYSTEM_VERSION to 1. The nonlegacy
+  # toolchain uses the API level there and does not set ANDROID_PLATFORM_LEVEL.
+  if(ANDROID_PLATFORM_LEVEL)
+    set(WORKLETS_RUST_ANDROID_API "${ANDROID_PLATFORM_LEVEL}")
+  elseif(CMAKE_SYSTEM_VERSION MATCHES "^[0-9]+$")
+    set(WORKLETS_RUST_ANDROID_API "${CMAKE_SYSTEM_VERSION}")
+  else()
+    message(
+      FATAL_ERROR "[Worklets Rust] Cannot determine the Android API level")
+  endif()
+  # Always ask Cargo to check its inputs; its own cache handles incremental
+  # builds, including edits to Rust sources without reconfiguring CMake.
+  add_custom_target(
+    worklets_rust_build
+    COMMAND
+      "${WORKLETS_BASH_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build-rust-runtime.sh" --platform
+      android --abi "${ANDROID_ABI}" --ndk "${CMAKE_ANDROID_NDK}" --api
+      "${WORKLETS_RUST_ANDROID_API}" --output-dir "${WORKLETS_RUST_OUTPUT_DIR}"
+    BYPRODUCTS "${WORKLETS_RUST_ARCHIVE}"
+    COMMENT "Building Worklets Rust runtime (release, ${ANDROID_ABI})"
+    VERBATIM)
+  add_library(worklets_rust_runtime STATIC IMPORTED)
+  set_target_properties(worklets_rust_runtime
+                        PROPERTIES IMPORTED_LOCATION "${WORKLETS_RUST_ARCHIVE}")
+  add_dependencies(worklets_rust_runtime worklets_rust_build)
+  add_dependencies(worklets worklets_rust_build)
+  target_compile_definitions(worklets PRIVATE WORKLETS_RUST_PROTOTYPE=1)
+  target_include_directories(
+    worklets PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../rust-runtime/include")
+  target_link_libraries(worklets worklets_rust_runtime dl log m)
+endif()
 
 if(${HERMES_ENABLE_DEBUGGER})
   string(APPEND CMAKE_CXX_FLAGS " -DHERMES_ENABLE_DEBUGGER=1")

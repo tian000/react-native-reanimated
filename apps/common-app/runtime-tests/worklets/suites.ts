@@ -14,6 +14,27 @@ export const WORKLETS_TEST_SUITES: RuntimeTestSuite[] = [
     disabled: !__DEV__,
   },
   {
+    testSuiteName: 'rust prototype',
+    importTest: () => {
+      require('./tests/rustPrototype/compatibility.test');
+    },
+  },
+  {
+    testSuiteName: 'rust prototype benchmarks',
+    importTest: () => {
+      require('./tests/rustPrototype/benchmark.test');
+    },
+    skipByDefault: true,
+  },
+  {
+    testSuiteName: 'rust prototype noop profile',
+    importTest: () => {
+      require('./tests/rustPrototype/noopProfile.test');
+    },
+    skipByDefault: true,
+    disabled: __DEV__,
+  },
+  {
     testSuiteName: 'memory',
     importTest: () => {
       require('./tests/memory/createSerializable.test');

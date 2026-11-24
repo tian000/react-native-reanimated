@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Inside Rust Worklets — implementation walkthrough</title>
+    <style>
+      :root{color-scheme:dark;--bg:#10151d;--panel:#19212d;--text:#e6edf5;--muted:#aab9ca;--accent:#8ee3c4;--line:#344257}*{box-sizing:border-box}main{overflow-wrap:anywhere}.grid>*{min-width:0}body{margin:0;background:var(--bg);color:var(--text);font:17px/1.65 system-ui,sans-serif}main{max-width:1100px;margin:auto;padding:54px 28px 90px}h1{font-size:clamp(36px,6vw,66px);line-height:1.08;letter-spacing:-2px;max-width:850px}h2{font-size:30px;margin-top:65px}h3{font-size:21px}p{max-width:850px}a{color:var(--accent)}.eyebrow{color:var(--accent);font:13px ui-monospace,monospace;letter-spacing:2px}.lead{font-size:22px;color:var(--muted)}.note,.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}.note{border-left:4px solid var(--accent)}nav{display:flex;gap:12px;flex-wrap:wrap;margin:30px 0}nav a{padding:7px 12px;border:1px solid var(--line);border-radius:30px;text-decoration:none}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.flow{display:flex;gap:10px;align-items:stretch;flex-wrap:wrap}.flow div{flex:1;min-width:150px;background:var(--panel);padding:18px;border-radius:12px;border-top:3px solid var(--accent)}small,.muted{color:var(--muted)}code,pre{font-family:ui-monospace,monospace;font-size:.9em}pre{padding:20px;background:#0b1017;overflow:auto;border-radius:12px}table{width:100%;border-collapse:collapse;font-size:15px}th,td{text-align:left;padding:14px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--accent)}.table{overflow:auto}details{background:var(--panel);padding:18px;margin:12px 0;border-radius:12px}summary{cursor:pointer;font-weight:650}button{background:var(--accent);color:#10151d;padding:11px 18px;border:0;border-radius:8px;cursor:pointer;font-weight:700;margin-right:8px}button:focus-visible,a:focus-visible{outline:3px solid #ffca85;outline-offset:4px}#step{min-height:145px;margin-top:15px}footer{margin-top:60px;border-top:1px solid var(--line);padding-top:20px;color:var(--muted)}@media(max-width:700px){.grid{grid-template-columns:1fr}main{padding:30px 18px}th,td{padding:9px}h2{font-size:26px}}@media print{body{background:white;color:black}.card,.note,.flow div,details{background:#f5f5f5;color:black}nav,button{display:none}a{color:#075e49}pre{background:#eee;color:black}h2{break-after:avoid}details{break-inside:avoid}}
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="eyebrow">
+        EXPERIMENTAL BACKEND · SOURCE WALKTHROUGH · NOVEMBER 24, 2026
+      </div>
+      <h1>Inside Rust Worklets</h1>
+      <p class="lead">
+        An API-compatible native-core experiment: keep JavaScript execution in
+        Hermes, move portable state and snapshot storage into Rust, and retain a
+        narrow C++ engine boundary.
+      </p>
+      <div class="note">
+        <strong>Status:</strong> opt-in prototype, not a production release or a
+        proven performance improvement. This document describes the standalone
+        checkout, based on
+        <code>2d28399881d89003c65f9e7eeb4ee7c1014a4ede</code>. The separately
+        adapted wallet/iPhone build includes compatibility changes not contained
+        in this branch.
+      </div>
+      <nav>
+        <a href="#boundary">Architecture</a
+        ><a href="#capture">Capture walkthrough</a
+        ><a href="#arena">Arena layout</a><a href="#ownership">Ownership</a
+        ><a href="#modules">Source map</a><a href="#evidence">Evidence</a
+        ><a href="#build">Try it</a>
+      </nav>
+      <h2 id="boundary">1. The architectural boundary</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>JavaScript</h3>
+          <p>
+            Public Worklets calls, capture traversal, serialization cache,
+            worklet code and reactive consumers. The Babel/Metro integration
+            still prepares executable worklets.
+          </p>
+        </div>
+        <div class="card">
+          <h3>C++ / JSI</h3>
+          <p>
+            Engine access, concrete Serializable facades, runtime locks, thread
+            entry, exception translation, JNI and Objective-C integration.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Rust</h3>
+          <p>
+            Native queues, timers, state registries, access policy and immutable
+            payload storage exposed through a C ABI static library.
+          </p>
+        </div>
+      </div>
+      <p>
+        The Rust library does not interpret JavaScript and does not replace
+        Hermes or Reanimated. The public JavaScript API and Reanimated StableApi
+        boundary remain the compatibility target. Internal concrete C++ headers
+        require matching feature macros and Rust headers.
+      </p>
+      <h2 id="capture">2. Follow one captured object</h2>
+      <pre>
+const payload = { prices: [10, 12], label: 'USD' };
+runOnUISync(() => {
+  'worklet';
+  return payload.prices[1];
+});</pre
+      >
+      <div class="flow">
+        <div>
+          <strong>01 · Traverse</strong><br />JS walks the captured graph and
+          consults its cache.
+        </div>
+        <div>
+          <strong>02 · Append</strong><br />C++ adapters append typed records to
+          a Rust arena.
+        </div>
+        <div>
+          <strong>03 · Publish</strong><br />The arena seals before exposing
+          borrowed storage.
+        </div>
+        <div>
+          <strong>04 · Execute</strong><br />C++ reconstructs destination JSI
+          values; Hermes runs the function.
+        </div>
+      </div>
+      <p>
+        This is a snapshot, not a live proxy back to the React Native runtime.
+        Source bytes are copied into native storage. Reconstructing destination
+        JS values still allocates and may copy data. No zero-copy transfer
+        between JS heaps is claimed.
+      </p>
+      <h3>Interactive ownership trace</h3>
+      <button id="next" type="button">Next step →</button
+      ><button id="reset" type="button">Restart</button>
+      <div id="step" class="note" aria-live="polite"></div>
+      <noscript
+        ><p>
+          JavaScript is optional: the complete capture sequence is described
+          above and below.
+        </p></noscript
+      >
+      <h2 id="arena">3. Contiguous snapshot arenas</h2>
+      <pre>
+Owning handle = arena reference + node index
+
+Arena
+ ├─ nodes[]       kind + scalar bits + ranges     (32-byte record)
+ ├─ edges[]       local index / imported edge     (8-byte record)
+ ├─ text spans[]  offset + length
+ ├─ bytes[]       strings, property keys, buffers
+ ├─ metadata[]    typed-buffer details
+ └─ imports / foreign owners
+
+local child → earlier node index
+external child → already sealed snapshot
+foreign child → explicitly owned C++ wrapper</pre
+      >
+      <p>
+        These are several contiguous buffers, not a promise of one allocation
+        for a whole capture. Capacity grows amortized; publication or reentrancy
+        can split a traversal into multiple segments. Imports share sealed child
+        snapshots instead of repeatedly copying their contents.
+      </p>
+      <p>
+        Pending metadata reads copy values under a short lock. Borrowed text and
+        child views require frozen storage, pinned transitively by an owning
+        root. Escaping a child acquires an arena reference without allocating an
+        independent node handle. It also retains the child's entire pure
+        segment: a small retained child can keep large siblings alive.
+      </p>
+      <h2 id="ownership">4. The ownership rules that matter</h2>
+      <details open>
+        <summary>Pure data can detach; engine identity cannot</summary>
+        <p>
+          Ordinary detachable subgraphs use indexed native storage.
+          Function-bearing, retaining, native-state and subclass values preserve
+          their C++ identities and runtime-aware cleanup. Sensitive nodes occupy
+          isolated segments that seal immediately; the capture scope releases
+          its own sensitive-segment reference after ownership transfers to the
+          returned node.
+        </p>
+      </details>
+      <details>
+        <summary>Nested capture must seal its parent first</summary>
+        <p>
+          A getter or callback may start another capture. Entering a nested
+          scope seals the previous active arena before creating the new scope.
+          Otherwise a nested foreign wrapper could own the outer arena while the
+          outer arena imports the nested snapshot, introducing an ownership
+          cycle. Local backward edges and sealed external imports constrain the
+          native graph to a DAG.
+        </p>
+      </details>
+      <details>
+        <summary>Destruction is part of the API contract</summary>
+        <p>
+          Native snapshot chains and shared DAGs are drained iteratively to
+          avoid recursive destructor stack overflow. Opaque foreign cleanup
+          remains a C++ responsibility and is not covered by a blanket
+          native-DAG guarantee. No foreign callback may unwind through a Rust
+          ABI frame. Stale pointers, invalid lifetimes and incorrect
+          thread-affinity assumptions still violate the FFI contract.
+        </p>
+      </details>
+      <details>
+        <summary>Rust does not make JSI handles thread-safe</summary>
+        <p>
+          There are no unsafe Send/Sync declarations that simply bless raw JSI
+          values. Integer cookies carry foreign ownership obligations, not a
+          proof of engine safety. C++ must pin the appropriate runtime and
+          perform engine operations and cleanup in the permitted context.
+        </p>
+      </details>
+      <h2>5. Scheduling without hidden engine access</h2>
+      <div class="flow">
+        <div>
+          <strong>Producer</strong><br />C++ packages an owned callback into an
+          opaque job.
+        </div>
+        <div>
+          <strong>Rust FIFO</strong><br />Push/pop under a mutex; workers wait
+          on a condition variable.
+        </div>
+        <div>
+          <strong>Consumer</strong><br />C++ takes ownership, invokes, and
+          releases through RAII.
+        </div>
+      </div>
+      <p>
+        Stopping detaches pending jobs and wakes waiters. Rejected and cancelled
+        jobs are dropped outside Rust locks so cleanup may safely reenter
+        supported operations. The queue is unbounded, matching the original
+        implementation. Timer batches and animation-frame snapshots preserve
+        their existing ordering semantics.
+      </p>
+      <p>
+        This backend uses locks and atomics intentionally. Rust does not prevent
+        lock-order deadlocks. Runtime teardown, JS allocation under locks, and
+        foreign destructors still require explicit review.
+      </p>
+      <h2 id="modules">6. Read the implementation</h2>
+      <div class="table">
+        <table>
+          <thead>
+            <tr>
+              <th>Rust module</th>
+              <th>Responsibility</th>
+              <th>Boundary / behavior</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><a href="src/queue.rs">queue.rs</a></td>
+              <td>Worker FIFO</td>
+              <td>
+                Mutex + condition variable; accepted jobs transfer ownership.
+                C++ invokes popped jobs, Rust drops rejected or cancelled jobs
+                outside the queue lock.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/timers.rs">timers.rs</a></td>
+              <td>Deadlines</td>
+              <td>
+                Ordered deadlines, wakeups and due batches. The C++ event loop
+                supplies the thread and invokes callbacks under the runtime
+                contract.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/batching.rs">batching.rs</a></td>
+              <td>UI and frame state</td>
+              <td>
+                Atomic gates and owned frame snapshots. A frame extracts its
+                batch before invocation, so reentrant callbacks belong to the
+                next frame.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/registry.rs">registry.rs</a></td>
+              <td>Runtime registry</td>
+              <td>
+                Runtime IDs, live/ready records and update storage. Foreign
+                weak-runtime promotion remains an explicit C++ operation.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/tasks.rs">tasks.rs</a></td>
+              <td>Task boundaries</td>
+              <td>
+                Root-task and microtask-checkpoint state; exception cleanup must
+                finish the task while the runtime is still protected.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/nodes.rs">nodes.rs</a></td>
+              <td>Snapshot arenas</td>
+              <td>
+                Typed records, indexed edges, text spans and byte buffers.
+                Mutable construction becomes immutable publication.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/values.rs">values.rs</a></td>
+              <td>Metadata records</td>
+              <td>
+                Scalar/text/ordered-child records still support metadata and
+                mixed bridge users outside ordinary arena graphs.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/retaining.rs">retaining.rs</a></td>
+              <td>Retaining-cache publication</td>
+              <td>
+                In-place atomic publication metadata for stable C++-owned cache
+                slots. C++ still owns engine values, chunks and runtime-aware
+                destruction.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/storage.rs">storage.rs</a></td>
+              <td>Pinned storage</td>
+              <td>
+                Append-only foreign-owned entries and pinned snapshots; final
+                foreign destruction occurs outside metadata locks.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/synchronizable.rs">synchronizable.rs</a></td>
+              <td>Shared access policy</td>
+              <td>
+                Synchronization and access state behind the existing
+                synchronizable API; engine values remain in the bridge.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/networking.rs">networking.rs</a></td>
+              <td>Request lifecycle</td>
+              <td>
+                Request/socket IDs, runtime ownership and settlement state.
+                Platform networking and JS callbacks remain native adapters.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/text.rs">text.rs</a></td>
+              <td>Text decoding</td>
+              <td>
+                Native byte-to-text decoding and label handling, with
+                compatibility tests for malformed input.
+              </td>
+            </tr>
+            <tr>
+              <td><a href="src/lifecycle.rs">lifecycle.rs</a></td>
+              <td>Runtime state</td>
+              <td>Lifecycle flags and related state behind native adapters.</td>
+            </tr>
+            <tr>
+              <td><a href="src/bytes.rs">bytes.rs</a></td>
+              <td>Byte ownership</td>
+              <td>
+                Immutable native byte storage; sharing this snapshot does not
+                share a JavaScript heap.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        Start with <a href="src/lib.rs">lib.rs</a>, then
+        <a href="include/worklets_rust_nodes.h">the arena C ABI</a> and
+        <a href="../Common/cpp/worklets/Rust/RustNode.cpp">RustNode.cpp</a>.
+        Public traversal scopes are in
+        <a href="../src/memory/serializable.native.ts">serializable.native.ts</a
+        >. Host regressions live in <a href="tests/">tests/</a>.
+      </p>
+      <h2 id="evidence">7. What the evidence establishes</h2>
+      <p>
+        The recorded arena freeze passed the targeted Bundle Mode suites: 17
+        Debug and 18 Release cases on each platform, plus broader Worklets and
+        Reanimated integration suites. The iOS environment was a simulator and
+        Android an emulator. These results belong to their recorded source
+        fingerprints; they are not a claim that every later edit has repeated
+        the full mobile matrix.
+      </p>
+      <div class="table">
+        <table>
+          <thead>
+            <tr>
+              <th>2,048-value host workload</th>
+              <th>Arena allocation requests</th>
+              <th>Per-node Rust Arc requests</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Scalars</td>
+              <td>14</td>
+              <td>2,051</td>
+            </tr>
+            <tr>
+              <td>Short strings</td>
+              <td>35</td>
+              <td>6,147</td>
+            </tr>
+            <tr>
+              <td>Three-property objects</td>
+              <td>49</td>
+              <td>12,291</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        These counts compare two Rust representations, not Rust against C++.
+        They include allocation/reallocation requests, not process RSS. The
+        recorded standalone scalar arena cost 664 requested bytes on Darwin. In
+        the recorded end-to-end arena comparison, all ten median-latency cases
+        were slower than fresh C++ on both platforms. Three launches per backend
+        are descriptive evidence, not a general language-performance conclusion.
+      </p>
+      <p>
+        Read <a href="ARENA.md">ARENA.md</a> for the measured arena results,
+        <a href="PROFILING.md">PROFILING.md</a> for earlier CPU/allocation
+        investigation, and <a href="REWRITE.md">REWRITE.md</a> for the pre-arena
+        architecture and validation history. Raw test and profiling recordings
+        are retained locally and are not distributed with this fork; see the
+        <a href="results/README.md">evidence note</a>.
+      </p>
+      <div class="note">
+        <strong>Still open:</strong> small-capture overhead, escaped-child
+        retention, destination materialization costs and redundant JS cache
+        markers. The arena does not remove Hermes WeakMap GC scanning. Rust also
+        does not automatically fix Reanimated/Fabric lifecycle bugs, reference
+        cycles or deadlocks.
+      </div>
+      <h2 id="build">8. Enable and compare</h2>
+      <pre>
+# Host Rust tests (validated toolchain)
+cd packages/react-native-worklets/rust-runtime
+cargo +1.93.0 test --locked
+
+# iOS: regenerate Pods with the opt-in backend
+cd apps/fabric-example/ios  # from repository root
+WORKLETS_RUST_PROTOTYPE=1 bundle exec pod install
+
+# Android: enable the Gradle property
+-PworkletsRustPrototype=true</pre
+      >
+      <p>
+        Use the repository's runtime-test driver and normal build instructions.
+        Turning Rust off requires regenerating the relevant native
+        configuration. Keep release mode, JS bundles, device, compiler and
+        feature flags matched when comparing backends. The crate is
+        standard-library-only and builds a static library with thin LTO and
+        panic=abort in Release.
+      </p>
+      <footer>
+        Standalone research prototype · Generated from the local implementation
+        on November 24, 2026 · No external assets, analytics, or network
+        requests · Open this HTML file in a browser to use the interactive
+        trace.
+      </footer>
+    </main>
+    <script>
+      const stages=[['1 / 6 · Begin capture','The public serialization entry creates a scoped capture context. Recursive children share it; a nested public capture gets its own context.'],['2 / 6 · Append children','Numbers, text and ordinary container records append to growable buffers. A parent points backward to its local children. No pointers into growable buffers escape.'],['3 / 6 · Encounter identity-sensitive data','If a foreign or function-bearing child is present, construction isolates the sensitive node in a segment, seals it and clears the capture scope’s owning reference.'],['4 / 6 · Seal and publish','Borrowed traversal freezes the buffers. Subsequent appends rotate to another segment. Ending or unwinding a capture also seals cached or escaped children.'],['5 / 6 · Execute in the destination','C++ pins the snapshot, traverses borrowed views and creates runtime-local JS values. Hermes executes the worklet; Rust never executes JS callbacks.'],['6 / 6 · Release','The final arena owner releases native buffers and imported DAG edges iteratively. An escaped child keeps its whole pure segment alive. Foreign cleanup follows the C++ runtime-affinity contract.']];let current=0;function show(){const box=document.getElementById('step');box.replaceChildren();const title=document.createElement('strong');title.textContent=stages[current][0];const p=document.createElement('p');p.textContent=stages[current][1];box.append(title,p)}document.getElementById('next').onclick=()=>{current=(current+1)%stages.length;show()};document.getElementById('reset').onclick=()=>{current=0;show()};show();
+    </script>
+  </body>
+</html>

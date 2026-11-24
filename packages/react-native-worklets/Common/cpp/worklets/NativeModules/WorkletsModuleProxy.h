@@ -112,7 +112,11 @@ class WorkletsModuleProxy : public std::enable_shared_from_this<WorkletsModulePr
   std::shared_ptr<WorkletRuntime> uiWorkletRuntime_;
   std::shared_ptr<JSIWorkletsModuleProxy> rnRuntimeProxy_;
   std::shared_ptr<AnimationFrameBatchinator> animationFrameBatchinator_;
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  RustAtomicFlag uiRuntimeStarted_;
+#else
   bool uiRuntimeStarted_;
+#endif
 #ifndef NDEBUG
   SingleInstanceChecker<WorkletsModuleProxy> singleInstanceChecker_;
 #endif // NDEBUG

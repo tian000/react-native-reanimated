@@ -3,6 +3,9 @@
 #include <iostream>
 #include <memory>
 #include <regex>
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+#include <worklets_rust_lifecycle.h>
+#endif
 #include <string>
 
 using namespace facebook;
@@ -10,6 +13,13 @@ using namespace facebook;
 namespace worklets {
 
 bool matchVersion(const std::string &version1, const std::string &version2) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  return worklets_rust_versions_match(
+             reinterpret_cast<const uint8_t *>(version1.data()),
+             version1.size(),
+             reinterpret_cast<const uint8_t *>(version2.data()),
+             version2.size()) == 1;
+#else
   std::regex pattern("^(\\d+)\\.(\\d+)\\.\\d+$");
   std::smatch mv1;
   std::smatch mv2;
@@ -18,6 +28,7 @@ bool matchVersion(const std::string &version1, const std::string &version2) {
   } else {
     return version1 == version2;
   }
+#endif
 }
 
 void checkJSVersion(

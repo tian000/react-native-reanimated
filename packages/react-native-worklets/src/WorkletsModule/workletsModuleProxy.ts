@@ -9,6 +9,9 @@ import type { WorkletRuntime } from '../types';
 
 /** Type of `__workletsModuleProxy` injected with JSI. */
 export interface WorkletsModuleProxy {
+  /** Internal allocation scope; absent when the Rust backend is disabled. */
+  _withSerializableSnapshot?<T>(this: void, capture: () => T): T;
+
   loadUnpackersWithCode(
     valueUnpackerCode: string,
     valueUnpackerLocation: string,

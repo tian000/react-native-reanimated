@@ -19,9 +19,15 @@ jsi::Function getCustomSerializableUnpacker(jsi::Runtime &rt) {
 jsi::Value CustomSerializable::toJSValue(jsi::Runtime &rt) {
   try {
     auto unpack = getCustomSerializableUnpacker(rt);
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+    auto data = metadata_.child(0)->toJSValue(rt);
+    const auto typeId = static_cast<int>(metadata_.number());
+#else
     auto data = data_->toJSValue(rt);
+    const auto typeId = typeId_;
+#endif
 
-    return unpack.call(rt, data, jsi::Value(typeId_));
+    return unpack.call(rt, data, jsi::Value(typeId));
   } catch (jsi::JSError &e) {
     throw std::runtime_error(
         std::string("[Worklets] Failed to deserialize CustomSerializable. Reason: ") + e.getMessage());

@@ -8,8 +8,13 @@ using namespace facebook;
 namespace worklets {
 
 jsi::Value SerializableTurboModuleLike::toJSValue(jsi::Runtime &rt) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  auto obj = metadata_.child(0)->toJSValue(rt).asObject(rt);
+  const auto prototype = metadata_.child(1)->toJSValue(rt);
+#else
   auto obj = properties_->toJSValue(rt).asObject(rt);
   const auto prototype = proto_->toJSValue(rt);
+#endif
   rt.global().getPropertyAsObject(rt, "Object").getPropertyAsFunction(rt, "setPrototypeOf").call(rt, obj, prototype);
 
   return obj;

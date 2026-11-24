@@ -32,7 +32,12 @@ jsi::Value SerializableRemoteFunction::toJSValue(jsi::Runtime &rt) {
   if (identity != nullptr && identity->isSameRuntime(hostIdentity_)) {
     return jsi::Value(rt, *function_);
   } else {
-    const auto name = name_.empty() ? jsi::Value::undefined() : jsi::String::createFromUtf8(rt, name_);
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+    const auto functionName = *metadata_.text(0);
+#else
+    const auto &functionName = name_;
+#endif
+    const auto name = functionName.empty() ? jsi::Value::undefined() : jsi::String::createFromUtf8(rt, functionName);
     auto holderFunction = getRemoteFunctionUnpacker(rt).call(rt, name).getObject(rt);
     holderFunction.setNativeState(rt, std::make_shared<SerializableJSRef>(shared_from_this()));
     return holderFunction;

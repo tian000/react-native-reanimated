@@ -138,6 +138,10 @@ val IS_REANIMATED_EXAMPLE_APP: Boolean = safeAppExtGet("isReanimatedExampleApp",
 val WORKLETS_FEATURE_FLAGS: String = getStaticFeatureFlagsString(featureFlags)
 val HERMES_V1_ENABLED: Boolean = getHermesV1Enabled()
 val WORKLETS_PROFILING: Boolean = safeAppExtGet("enableWorkletsProfiling", false)?.toString()?.toBoolean() ?: false
+val WORKLETS_RUST_PROTOTYPE: Boolean = providers.gradleProperty("workletsRustPrototype").orNull?.toBoolean() ?: false
+val WORKLETS_CPP_O3: Boolean = providers.gradleProperty("workletsCppO3")
+    .map { it.toBooleanStrict() }
+    .getOrElse(false)
 
 // Set version for prefab
 version = WORKLETS_VERSION
@@ -210,6 +214,8 @@ extensions.configure<LibraryExtension> {
                     "-DREACT_NATIVE_DIR=${toPlatformFileString(reactNativeRootDir.path)}",
                     "-DIS_REANIMATED_EXAMPLE_APP=$IS_REANIMATED_EXAMPLE_APP",
                     "-DWORKLETS_PROFILING=$WORKLETS_PROFILING",
+                    "-DWORKLETS_RUST_PROTOTYPE=$WORKLETS_RUST_PROTOTYPE",
+                    "-DWORKLETS_CPP_O3=$WORKLETS_CPP_O3",
                     "-DWORKLETS_VERSION=$WORKLETS_VERSION",
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                     "-DWORKLETS_FEATURE_FLAGS=$WORKLETS_FEATURE_FLAGS",

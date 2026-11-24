@@ -17,8 +17,15 @@ jsi::Value SerializableImport::toJSValue(jsi::Runtime &rt) {
     return jsi::Value::undefined();
   }
 
-  const auto imported = jsi::String::createFromUtf8(rt, imported_);
-  return metroRequire.asObject(rt).asFunction(rt).call(rt, source_).asObject(rt).getProperty(rt, imported);
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  const auto importedName = *metadata_.text(0);
+  const auto source = metadata_.number();
+#else
+  const auto &importedName = imported_;
+  const auto source = source_;
+#endif
+  const auto imported = jsi::String::createFromUtf8(rt, importedName);
+  return metroRequire.asObject(rt).asFunction(rt).call(rt, source).asObject(rt).getProperty(rt, imported);
 }
 
 jsi::Value makeSerializableImport(jsi::Runtime &rt, const double source, const jsi::String &imported) {

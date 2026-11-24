@@ -1,4 +1,11 @@
-import { createSerializable } from 'react-native-worklets';
+import {
+  createSerializable,
+  createSerializableArray,
+  createSerializableObject,
+  createSerializableMap,
+  createSerializableSet,
+  createSerializableWorklet,
+} from 'react-native-worklets';
 
 jest.mock('react-native-worklets/initializers/initializers', () => ({
   init: () => {},
@@ -158,5 +165,162 @@ describe('createSerializable with `__proto__` key', () => {
       true
     );
     expect(clonedB.__proto__).toEqual({ __serializableRef: true, value: {} });
+  });
+});
+
+describe('snapshot capture scopes', () => {
+  const globalWithDev = globalThis as unknown as { __DEV__?: boolean };
+  const oldDev = globalWithDev.__DEV__;
+  const oldProxy = globalThis.__workletsModuleProxy;
+  let captures: number;
+  let active: number;
+  let maximumActive: number;
+
+  beforeEach(() => {
+    globalWithDev.__DEV__ = true;
+    captures = 0;
+    active = 0;
+    maximumActive = 0;
+    globalThis.__workletsModuleProxy = {
+      ...oldProxy,
+      _withSerializableSnapshot<T>(capture: () => T): T {
+        captures++;
+        active++;
+        maximumActive = Math.max(maximumActive, active);
+        try {
+          return capture();
+        } finally {
+          active--;
+        }
+      },
+    };
+  });
+
+  afterEach(() => {
+    globalThis.__workletsModuleProxy = oldProxy;
+    globalWithDev.__DEV__ = oldDev;
+  });
+
+  test.each([undefined, null, false, true, 0, -0, NaN, 42, 12n, 'text'])(
+    'scalar %s avoids a native capture callback',
+    (value) => {
+      expect(createSerializable(value)).toHaveProperty(
+        '__serializableRef',
+        true
+      );
+      expect(captures).toBe(0);
+    }
+  );
+
+  test('cached public captures reuse their reference without opening a scope', () => {
+    const value = { nested: [1, 2] };
+    const first = createSerializable(value);
+    expect(createSerializable(value)).toBe(first);
+    expect(createSerializable(first)).toBe(first);
+    expect(captures).toBe(1);
+  });
+
+  test('a cache hit inside a getter does not open a nested capture', () => {
+    const cached = { nested: [1, 2] };
+    const first = createSerializable(cached);
+    createSerializable({
+      get value() {
+        expect(createSerializable(cached)).toBe(first);
+        return 3;
+      },
+    });
+    expect(captures).toBe(2);
+    expect(maximumActive).toBe(1);
+  });
+
+  test('recursive arrays, objects, maps and sets share one capture', () => {
+    createSerializable([{ nested: new Map([[1, new Set([2, 3])]]) }]);
+    expect(captures).toBe(1);
+    expect(maximumActive).toBe(1);
+    expect(active).toBe(0);
+  });
+
+  test.each([
+    () => createSerializableArray([{ nested: [1, 2] }]),
+    () => createSerializableObject({ nested: [1, 2] }),
+    () => createSerializableMap(new Map([[{ key: 1 }, [2, 3]]])),
+    () => createSerializableSet(new Set([{ nested: [1, 2] }])),
+  ])('specialized composite entrypoint uses one scope', (capture) => {
+    capture();
+    expect(captures).toBe(1);
+    expect(maximumActive).toBe(1);
+    expect(active).toBe(0);
+  });
+
+  test.each([
+    () => {
+      const value = [1, 2];
+      return () => createSerializableArray(value);
+    },
+    () => {
+      const value = { nested: [1, 2] };
+      return () => createSerializableObject(value);
+    },
+    () => {
+      const value = new Map([[1, 2]]);
+      return () => createSerializableMap(value);
+    },
+    () => {
+      const value = new Set([1, 2]);
+      return () => createSerializableSet(value);
+    },
+  ])('specialized cache hits avoid a capture callback', (makeCapture) => {
+    const capture = makeCapture();
+    const first = capture();
+    expect(capture()).toBe(first);
+    expect(captures).toBe(1);
+  });
+
+  test('the specialized worklet entrypoint captures its closure in one scope', () => {
+    const worklet = Object.assign(() => 42, {
+      __workletHash: 42,
+      __closure: { values: [1, 2, 3] },
+      __initData: { code: 'function(){return 42;}' },
+    });
+    createSerializableWorklet(worklet);
+    expect(captures).toBe(1);
+    expect(active).toBe(0);
+  });
+
+  test('a getter making a public capture gets a nested independent scope', () => {
+    let entered = false;
+    createSerializable({
+      get value() {
+        if (!entered) {
+          entered = true;
+          createSerializable({ independentlyCaptured: [1, 2] });
+        }
+        return 3;
+      },
+    });
+    expect(captures).toBe(2);
+    expect(maximumActive).toBe(2);
+    expect(active).toBe(0);
+  });
+
+  test('a throwing getter unwinds the capture and the next capture succeeds', () => {
+    const error = new Error('capture getter failure');
+    expect(() =>
+      createSerializable({
+        get value() {
+          throw error;
+        },
+      })
+    ).toThrow(error);
+    expect(active).toBe(0);
+    createSerializable([7, 8]);
+    expect(captures).toBe(2);
+    expect(active).toBe(0);
+  });
+
+  test('the flag-off proxy needs no capture hook', () => {
+    delete globalThis.__workletsModuleProxy._withSerializableSnapshot;
+    expect(createSerializable([1])).toHaveProperty('__serializableRef', true);
+    expect(captures).toBe(0);
   });
 });

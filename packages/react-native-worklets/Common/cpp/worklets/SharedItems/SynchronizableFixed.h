@@ -11,11 +11,18 @@ namespace worklets {
 
 class SynchronizableFixed final : public Synchronizable {
  public:
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  explicit SynchronizableFixed(double value);
+  explicit SynchronizableFixed(bool value);
+  ~SynchronizableFixed() override;
+#else
   explicit SynchronizableFixed(double value)
       : Synchronizable(true), value_(std::in_place_type<std::atomic<double>>, value) {}
 
   explicit SynchronizableFixed(bool value)
       : Synchronizable(true), value_(std::in_place_type<std::atomic<bool>>, value) {}
+
+#endif
 
   template <
       typename TInteger,
@@ -39,7 +46,12 @@ class SynchronizableFixed final : public Synchronizable {
   SynchronizableValue load() const;
   [[noreturn]] void throwTypeMismatch() const;
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  WorkletsRustFixed *value_;
+  const bool isNumber_;
+#else
   std::variant<std::atomic<double>, std::atomic<bool>> value_;
+#endif
 };
 
 static_assert(std::atomic<double>::is_always_lock_free);

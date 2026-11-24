@@ -2,6 +2,8 @@
 
 #include <jsi/jsi.h>
 #include <worklets/Compat/ReactNativeDebug.h>
+#include <worklets/Rust/RustStorage.h>
+#include <worklets/Rust/RustValue.h>
 #include <worklets/SharedItems/Serializable/CustomSerializable.h>
 #include <worklets/SharedItems/Serializable/Serializable.h>
 #include <worklets/WorkletRuntime/WorkletRuntime.h>
@@ -25,6 +27,10 @@ class MemoryManager {
   void loadCustomSerializable(jsi::Runtime &runtime, const jsi::Array &registry, const SerializationData &data);
 
   std::mutex customSerializationDataMutex_;
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  RustStorage<RustValue> customSerializationData_;
+#else
   std::vector<SerializationData> customSerializationData_;
+#endif
 };
 } // namespace worklets

@@ -202,14 +202,54 @@ function formatSerializationPath(): string {
   return serializationPathStack.join('');
 }
 
+/**
+ * A private native scope packs one traversal; reentrant public calls get their
+ * own scope.
+ */
+function withSerializableSnapshot<T>(capture: () => T): T {
+  'worklet';
+  const scopedCapture =
+    globalThis.__workletsModuleProxy?._withSerializableSnapshot;
+  return scopedCapture === undefined ? capture() : scopedCapture(capture);
+}
+
 export function createSerializable<TValue>(
   value: TValue,
   shouldPersistRemote = false,
   depth = 0
 ): SerializableRef<TValue> {
-  detectCyclicObject(value, depth);
+  // Scalars do not build a graph. Symbols keep the scoped path because their
+  // String conversion can call user code through a replaced global function.
+  const type = typeof value;
+  if (value === null || (type !== 'object' && type !== 'function')) {
+    if (type === 'symbol') {
+      return withSerializableSnapshot(() =>
+        createSerializableImpl(value, shouldPersistRemote, depth)
+      );
+    }
+    return createSerializableImpl(value, shouldPersistRemote, depth);
+  }
 
-  const isFunction = typeof value === 'function';
+  detectCyclicObject(value, depth);
+  const cached = getFromCache(value as object);
+  if (cached !== undefined) {
+    return cached as SerializableRef<TValue>;
+  }
+  return withSerializableSnapshot(() =>
+    createSerializableObjectImpl(
+      value as TValue & object,
+      shouldPersistRemote,
+      depth
+    )
+  );
+}
+
+function createSerializableImpl<TValue>(
+  value: TValue,
+  shouldPersistRemote = false,
+  depth = 0
+): SerializableRef<TValue> {
+  detectCyclicObject(value, depth);
 
   if (typeof value === 'string') {
     return cloneString(value) as SerializableRef<TValue>;
@@ -243,6 +283,17 @@ export function createSerializable<TValue>(
   if (cached !== undefined) {
     return cached as SerializableRef<TValue>;
   }
+
+  return createSerializableObjectImpl(value, shouldPersistRemote, depth);
+}
+
+/** Dispatch after cyclic detection and the single cache lookup. */
+function createSerializableObjectImpl<TValue>(
+  value: TValue & object,
+  shouldPersistRemote: boolean,
+  depth: number
+): SerializableRef<TValue> {
+  const isFunction = typeof value === 'function';
 
   if (Array.isArray(value)) {
     return cloneArray(value, shouldPersistRemote, depth);
@@ -341,7 +392,7 @@ export function createSerializableArray<TValue extends unknown[]>(
   }
   return (
     (getFromCache(value) as SerializableRef<TValue> | undefined) ??
-    cloneArray(value, false, 0)
+    withSerializableSnapshot(() => cloneArray(value, false, 0))
   );
 }
 
@@ -362,7 +413,7 @@ export function createSerializableObject<TValue extends object>(
   }
   return (
     (getFromCache(value) as SerializableRef<TValue> | undefined) ??
-    clonePlainJSObject(value, false, 0)
+    withSerializableSnapshot(() => clonePlainJSObject(value, false, 0))
   );
 }
 
@@ -372,8 +423,12 @@ export function createSerializableMap<TKey, TValue>(
   if (__DEV__ && !(value instanceof Map)) {
     throw new Error('[Worklets] `createSerializableMap` expects a Map.');
   }
-  return ((getFromCache(value) as SerializableRef<Map<unknown, unknown>>) ??
-    cloneMap(value)) as SerializableRef<Map<TKey, TValue>>;
+  return (
+    (getFromCache(value) as SerializableRef<Map<TKey, TValue>> | undefined) ??
+    withSerializableSnapshot(
+      () => cloneMap(value) as SerializableRef<Map<TKey, TValue>>
+    )
+  );
 }
 
 export function createSerializableSet<TValue>(
@@ -382,8 +437,12 @@ export function createSerializableSet<TValue>(
   if (__DEV__ && !(value instanceof Set)) {
     throw new Error('[Worklets] `createSerializableSet` expects a Set.');
   }
-  return ((getFromCache(value) as SerializableRef<Set<unknown>>) ??
-    cloneSet(value)) as SerializableRef<Set<TValue>>;
+  return (
+    (getFromCache(value) as SerializableRef<Set<TValue>> | undefined) ??
+    withSerializableSnapshot(
+      () => cloneSet(value) as SerializableRef<Set<TValue>>
+    )
+  );
 }
 
 export function createSerializableError<TValue extends Error>(
@@ -531,11 +590,14 @@ export function createSerializableWorklet<
   }
   return (
     (getFromCache(value) as SerializableRef<TValue> | undefined) ??
-    (cloneWorklet(
-      value as unknown as WorkletFunction,
-      false,
-      0
-    ) as unknown as SerializableRef<TValue>)
+    withSerializableSnapshot(
+      () =>
+        cloneWorklet(
+          value as unknown as WorkletFunction,
+          false,
+          0
+        ) as unknown as SerializableRef<TValue>
+    )
   );
 }
 
@@ -691,10 +753,10 @@ function cloneObjectProperties<T extends object>(
     }
     if (__DEV__) {
       clonedProps[key] = withPathSegment(`[${JSON.stringify(key)}]`, () =>
-        createSerializable(element, shouldPersistRemote, depth + 1)
+        createSerializableImpl(element, shouldPersistRemote, depth + 1)
       );
     } else {
-      clonedProps[key] = createSerializable(
+      clonedProps[key] = createSerializableImpl(
         element,
         shouldPersistRemote,
         depth + 1
@@ -713,9 +775,9 @@ function cloneArray<T extends unknown[]>(
   const clonedElements = value.map((element, index) =>
     __DEV__
       ? withPathSegment(`[${index}]`, () =>
-          createSerializable(element, shouldPersistRemote, depth + 1)
+          createSerializableImpl(element, shouldPersistRemote, depth + 1)
         )
-      : createSerializable(element, shouldPersistRemote, depth + 1)
+      : createSerializableImpl(element, shouldPersistRemote, depth + 1)
   );
   const clone = WorkletsModule.createSerializableArray(
     clonedElements,
@@ -802,9 +864,9 @@ function cloneWorklet<TValue extends WorkletFunction>(
     // serialized/deserialized once.
     clonedProps.__initData = __DEV__
       ? withPathSegment('["__initData"]', () =>
-          createSerializable(value.__initData, true, depth + 1)
+          createSerializableImpl(value.__initData, true, depth + 1)
         )
-      : createSerializable(value.__initData, true, depth + 1);
+      : createSerializableImpl(value.__initData, true, depth + 1);
 
     const clone = WorkletsModule.createSerializableWorklet(
       clonedProps,
@@ -874,17 +936,17 @@ function cloneMap(
   for (const [key, element] of value.entries()) {
     if (__DEV__) {
       clonedKeys.push(
-        withPathSegment(`.keys()[${index}]`, () => createSerializable(key))
+        withPathSegment(`.keys()[${index}]`, () => createSerializableImpl(key))
       );
       clonedValues.push(
         withPathSegment(`.values()[${index}]`, () =>
-          createSerializable(element)
+          createSerializableImpl(element)
         )
       );
       index++;
     } else {
-      clonedKeys.push(createSerializable(key));
-      clonedValues.push(createSerializable(element));
+      clonedKeys.push(createSerializableImpl(key));
+      clonedValues.push(createSerializableImpl(element));
     }
   }
   const clone = WorkletsModule.createSerializableMap(clonedKeys, clonedValues);
@@ -902,12 +964,12 @@ function cloneSet(value: Set<unknown>): SerializableRef<Set<unknown>> {
     if (__DEV__) {
       clonedElements.push(
         withPathSegment(`.values()[${index}]`, () =>
-          createSerializable(element)
+          createSerializableImpl(element)
         )
       );
       index++;
     } else {
-      clonedElements.push(createSerializable(element));
+      clonedElements.push(createSerializableImpl(element));
     }
   }
   const clone = WorkletsModule.createSerializableSet(clonedElements);
@@ -996,8 +1058,8 @@ function cloneCustom<TValue extends object, TPacked = unknown>(
   // `pack` is user code. Whatever it serializes is not part of `data`.
   functionsSeen = seen;
   const serialized = __DEV__
-    ? withPathSegment('.pack()', () => createSerializable(packedData))
-    : createSerializable(packedData);
+    ? withPathSegment('.pack()', () => createSerializableImpl(packedData))
+    : createSerializableImpl(packedData);
 
   return markIfRemoteFunctionBearing(
     WorkletsModule.createCustomSerializable(
@@ -1222,7 +1284,7 @@ function makeShareableCloneOnUIRecursiveLEGACY<TValue>(
       undefined
     ) as FlatSerializableRef<TValue>;
   }
-  return cloneRecursive(value);
+  return withSerializableSnapshot(() => cloneRecursive(value));
 }
 
 /** @deprecated This function is no longer supported. */

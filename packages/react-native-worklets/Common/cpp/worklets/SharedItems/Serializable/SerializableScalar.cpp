@@ -8,7 +8,11 @@ using namespace facebook;
 
 namespace worklets {
 
-jsi::Value SerializableScalar::toJSValue(jsi::Runtime &) {
+jsi::Value SerializableScalar::toJSValue(jsi::Runtime &rt) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  return data_.toJSValue(rt);
+#else
+  (void)rt;
   switch (valueType_) {
     case Serializable::ValueType::UndefinedType:
       return jsi::Value();
@@ -21,6 +25,7 @@ jsi::Value SerializableScalar::toJSValue(jsi::Runtime &) {
     default:
       throw std::runtime_error("[Worklets] Attempted to convert object that's not of a scalar type.");
   }
+#endif
 }
 
 jsi::Value makeSerializableNumber(jsi::Runtime &rt, double number) {

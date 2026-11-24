@@ -1,4 +1,7 @@
 #pragma once
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+#include <worklets/Rust/RustAtomicFlag.h>
+#endif
 
 #include <jsi/jsi.h>
 #include <worklets/Compat/ReactNativeDebug.h>
@@ -153,6 +156,31 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
   void runSyncAndDiscardAndDrainMicrotasks(const TCallable &callable, TArgs &&...args) const {
     auto lock = acquireRuntimeLock();
     static_cast<void>(runSyncImpl<MicrotaskCheckpoint::Run>(callable, std::forward<TArgs>(args)...));
+  }
+
+  /** Keep an engine error under its owning runtime lock while detaching its
+   * message/stack. Only plain strings cross to the calling runtime. */
+  template <typename TCall>
+  auto withCallerError(jsi::Runtime &caller, TCall &&call) const -> std::invoke_result_t<TCall> {
+    auto lock = acquireRuntimeLock();
+    std::string message;
+    std::string stack;
+    try {
+      return std::forward<TCall>(call)();
+    } catch (const jsi::JSError &error) {
+      if (&caller == &getJSIRuntime()) {
+        throw;
+      }
+      message = error.getMessage();
+      stack = error.getStack();
+    }
+    // The original JSError (and its engine Value) has been destroyed before
+    // releasing the target lock or constructing a caller-owned exception.
+    if (lock.owns_lock())
+      lock.unlock();
+    auto value = caller.createError(jsi::String::createFromUtf8(caller, message));
+    value.getObject(caller).setProperty(caller, "stack", stack);
+    throw jsi::JSError(std::move(value), std::move(message), std::move(stack));
   }
 
   /**
@@ -427,19 +455,12 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
   auto invokeWithMicrotaskCheckpointPolicyImpl(TInvoker &&invoke) const -> std::invoke_result_t<TInvoker> {
     using Result = std::invoke_result_t<TInvoker>;
     auto &taskState = *taskState_;
-    const bool isRootTask = !taskState.rootTaskRunning;
-    taskState.rootTaskRunning = true;
-    if (isRootTask) {
-      taskState.rootTaskId++;
-    }
-    if constexpr (TCheckpoint == MicrotaskCheckpoint::Run) {
-      taskState.microtaskCheckpointRequested = true;
-    }
+    const bool isRootTask = taskState.beginTask(TCheckpoint == MicrotaskCheckpoint::Run);
     const auto checkpoint = [&]() {
       if (!isRootTask) {
         return;
       }
-      if (taskState.microtaskCheckpointRequested) {
+      if (taskState.checkpointRequested()) {
         if (microtaskQueueEnabled_) {
           jsi::Runtime &rt = getJSIRuntime();
 #ifndef NDEBUG
@@ -452,9 +473,8 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
           rt.drainMicrotasks();
 #endif // NDEBUG
         }
-        taskState.microtaskCheckpointRequested = false;
       }
-      taskState.rootTaskRunning = false;
+      taskState.finishRootTask();
     };
     try {
       if constexpr (std::is_void_v<Result>) {
@@ -467,8 +487,7 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
       }
     } catch (...) {
       if (isRootTask) {
-        taskState.microtaskCheckpointRequested = false;
-        taskState.rootTaskRunning = false;
+        taskState.finishRootTask();
       }
       throw;
     }
@@ -531,7 +550,11 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
   const std::string name_;
   std::shared_ptr<AsyncQueue> queue_;
   std::shared_ptr<EventLoop> eventLoop_;
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  RustAtomicFlag aborted_{false};
+#else
   std::atomic_bool aborted_{false};
+#endif
   const std::shared_ptr<RuntimeTaskState> taskState_{std::make_shared<RuntimeTaskState>()};
   std::weak_ptr<Networking> networking_;
 };

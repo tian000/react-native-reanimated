@@ -38,7 +38,9 @@ class DynamicFeatureFlags {
   static void setFlag(const std::string &name, bool value);
 
  private:
+#if !(defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE)
   static std::unordered_map<std::string, bool> flags_;
+#endif
 };
 
 } // namespace worklets

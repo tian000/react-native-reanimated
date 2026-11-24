@@ -1,6 +1,7 @@
 #pragma once
 
 #include <jsi/jsi.h>
+#include <worklets/Rust/RustBytes.h>
 
 #include <worklets/Compat/ReactNativeJSBigString.h>
 
@@ -34,7 +35,11 @@ class ScriptBuffer : public jsi::Buffer {
 
 class BytecodeBuffer : public jsi::Buffer {
  public:
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  explicit BytecodeBuffer(const std::vector<uint8_t> &bytecode) : bytecode_(bytecode.data(), bytecode.size()) {}
+#else
   explicit BytecodeBuffer(const std::vector<uint8_t> &bytecode) : bytecode_(bytecode) {}
+#endif
 
   size_t size() const override {
     return bytecode_.size();
@@ -45,7 +50,11 @@ class BytecodeBuffer : public jsi::Buffer {
   }
 
  private:
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  RustBytes bytecode_;
+#else
   std::vector<uint8_t> bytecode_;
+#endif
 };
 
 } // namespace worklets

@@ -31,6 +31,10 @@
 #include <worklets/WorkletRuntime/BundleModeConfig.h>
 #include <worklets/WorkletRuntime/RuntimeData.h>
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+#include <worklets/Rust/RustNode.h>
+#endif
+
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -106,12 +110,15 @@ inline jsi::Value runOnUISync(
   if (auto uiWorkletRuntime = weakUIWorkletRuntime.lock()) {
     auto serializableWorklet = extractSerializableOrThrow<SerializableWorklet>(
         rt, worklet, "[Worklets] Only worklets can be executed on UI runtime.");
+    auto serializedResult = uiWorkletRuntime->withCallerError(rt, [&] {
 #ifndef NDEBUG
-    auto serializedResult = uiWorkletRuntime->runSyncWithStackAndDrainMicrotasks<std::shared_ptr<Serializable>>(
-        serializableWorklet, scheduleStack);
+      auto serializedResult = uiWorkletRuntime->runSyncWithStackAndDrainMicrotasks<std::shared_ptr<Serializable>>(
+          serializableWorklet, scheduleStack);
 #else
     auto serializedResult = uiWorkletRuntime->runSyncAndDrainMicrotasksSerialized(serializableWorklet);
 #endif // NDEBUG
+      return serializedResult;
+    });
     return serializedResult->toJSValue(rt);
   }
   return jsi::Value::undefined();
@@ -132,12 +139,15 @@ jsi::Value runOnRuntimeSync(
   if (workletRuntime->isAborted() && &rt != &workletRuntime->getJSIRuntime()) [[unlikely]] {
     throw jsi::JSError(rt, "[Worklets] Cannot run work on an aborted Worklet Runtime.");
   }
+  auto serializedResult = workletRuntime->withCallerError(rt, [&] {
 #ifndef NDEBUG
-  auto serializedResult =
-      workletRuntime->runSyncWithStackAndDrainMicrotasks<std::shared_ptr<Serializable>>(worklet, scheduleStack);
+    auto serializedResult =
+        workletRuntime->runSyncWithStackAndDrainMicrotasks<std::shared_ptr<Serializable>>(worklet, scheduleStack);
 #else
   auto serializedResult = workletRuntime->runSyncAndDrainMicrotasksSerialized(worklet);
 #endif // NDEBUG
+    return serializedResult;
+  });
   return serializedResult->toJSValue(rt);
 }
 
@@ -336,6 +346,16 @@ RuntimeData::RuntimeId runtimeIdFromJS(const jsi::Value &value) {
 jsi::Object JSIWorkletsModuleProxy::toOptimizedObject(jsi::Runtime &rt) const {
   auto obj = jsi::Object(rt);
   using jsi_utils::at;
+
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  // RAII closes the capture even when user getters or serializers throw. A
+  // reentrant public serialization pushes a separate scope on this thread.
+  jsi_utils::addMethod<1>(
+      rt, obj, "_withSerializableSnapshot", [](jsi::Runtime &rt, const jsi::Value &, const jsi::Value(&args)[1]) {
+        RustNodeCaptureScope capture(rt);
+        return args[0].asObject(rt).asFunction(rt).call(rt);
+      });
+#endif
 
   jsi_utils::addMethod<19>(
       rt,
@@ -679,16 +699,19 @@ jsi::Object JSIWorkletsModuleProxy::toOptimizedObject(jsi::Runtime &rt) const {
         if (workletRuntime->isAborted() && &rt != &workletRuntime->getJSIRuntime()) [[unlikely]] {
           throw jsi::JSError(rt, "[Worklets] Cannot run work on an aborted Worklet Runtime.");
         }
+        auto serializedResult = workletRuntime->withCallerError(rt, [&] {
 #ifndef NDEBUG
-        std::optional<std::string> scheduleStack;
-        if (at<2>(args).isString()) {
-          scheduleStack = at<2>(args).asString(rt).utf8(rt);
-        }
-        auto serializedResult = workletRuntime->runSyncWithStackAndDrainMicrotasks<std::shared_ptr<Serializable>>(
-            serializableWorklet, scheduleStack);
+          std::optional<std::string> scheduleStack;
+          if (at<2>(args).isString()) {
+            scheduleStack = at<2>(args).asString(rt).utf8(rt);
+          }
+          auto serializedResult = workletRuntime->runSyncWithStackAndDrainMicrotasks<std::shared_ptr<Serializable>>(
+              serializableWorklet, scheduleStack);
 #else
         auto serializedResult = workletRuntime->runSyncAndDrainMicrotasksSerialized(serializableWorklet);
 #endif // NDEBUG
+          return serializedResult;
+        });
         return serializedResult->toJSValue(rt);
       });
 

@@ -2,6 +2,8 @@
 
 #include <jsi/jsi.h>
 #include <worklets/Compat/ReactNativeDebug.h>
+#include <worklets/Rust/RustAtomicFlag.h>
+#include <worklets/Rust/RustValue.h>
 #include <worklets/SharedItems/Serializable/Serializable.h>
 #include <worklets/Tools/JSScheduler.h>
 #include <worklets/WorkletRuntime/RuntimeData.h>
@@ -26,7 +28,11 @@ class SerializableRemoteFunction : public Serializable,
       : Serializable(ValueType::RemoteFunctionType),
         hostIdentity_(std::move(hostIdentity)),
         function_(std::make_unique<facebook::jsi::Value>(hostRuntime, std::move(function))),
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+        metadata_(static_cast<uint32_t>(ValueType::RemoteFunctionType), 0, {name}),
+#else
         name_(name),
+#endif
         jsScheduler_(jsScheduler) {
     react_native_assert(
         hostIdentity_.isRNRuntime() == (jsScheduler_ != nullptr) &&
@@ -55,10 +61,19 @@ class SerializableRemoteFunction : public Serializable,
   }
 
  private:
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  RustAtomicFlag settled_{false};
+#else
   std::atomic_bool settled_{false};
+#endif
   const RuntimeIdentity hostIdentity_;
   std::unique_ptr<facebook::jsi::Value> function_;
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  // Only the name is metadata; runtime identity and JSI ownership stay C++.
+  RustValue metadata_;
+#else
   const std::string name_;
+#endif
   const std::shared_ptr<JSScheduler> jsScheduler_;
 };
 

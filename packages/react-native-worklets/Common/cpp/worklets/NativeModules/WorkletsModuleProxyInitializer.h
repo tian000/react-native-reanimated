@@ -47,8 +47,14 @@ class WorkletsModuleProxyInitializer {
   const std::shared_ptr<RuntimeBindings> runtimeBindings_;
   const std::shared_ptr<RNRuntimeStatus> rnRuntimeStatus_;
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  std::unique_ptr<WorkletsRustInitializer, decltype(&worklets_rust_initializer_release)> stage_{
+      worklets_rust_initializer_new(),
+      worklets_rust_initializer_release};
+#else
   std::mutex mutex_;
   Stage stage_{Stage::Created};
+#endif
   ProxyPromise preparedProxyPromise_;
   ProxyFuture preparedProxy_;
   ProxyPromise aotProxyPromise_;

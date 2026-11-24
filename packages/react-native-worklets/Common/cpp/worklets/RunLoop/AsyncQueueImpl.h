@@ -10,14 +10,28 @@
 #include <queue>
 #include <string>
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+struct WorkletsRustQueue;
+#endif
+
 namespace worklets {
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+struct AsyncQueueState {
+  AsyncQueueState();
+  ~AsyncQueueState();
+  AsyncQueueState(const AsyncQueueState &) = delete;
+  AsyncQueueState &operator=(const AsyncQueueState &) = delete;
+  WorkletsRustQueue *queue;
+};
+#else
 struct AsyncQueueState {
   std::atomic_bool running{true};
   std::mutex mutex;
   std::condition_variable cv;
   std::queue<std::function<void()>> queue;
 };
+#endif
 
 class AsyncQueueImpl final : public AsyncQueue {
  public:

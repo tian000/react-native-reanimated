@@ -19,6 +19,9 @@ version_flag = "-DWORKLETS_VERSION=#{package['version']}"
 worklets_profiling_flag = ENV['IS_WORKLETS_PROFILING'] ? '-DWORKLETS_PROFILING' : ''
 hermes_v1_flag = ENV['RCT_HERMES_V1_ENABLED'] == '1' ? '-DHERMES_V1_ENABLED' : ''
 deprecation_flag = worklets_config[:is_reanimated_example_app] ? '-Werror=deprecated-declarations' : ''
+rust_prototype = ENV['WORKLETS_RUST_PROTOTYPE'] == '1'
+cpp_o3 = ENV.fetch('WORKLETS_CPP_O3', '0')
+raise '[Worklets] WORKLETS_CPP_O3 must be 0 or 1' unless ['0', '1'].include?(cpp_o3)
 
 # React Native doesn't expose these flags, but not having them
 # can lead to runtime errors due to ABI mismatches.
@@ -59,7 +62,7 @@ Pod::Spec.new do |s|
 
   s.dependency 'React-jsi'
   s.dependency 'React-hermes'
-  s.pod_target_xcconfig = {
+  pod_target_xcconfig = {
     "USE_HEADERMAP" => "YES",
     "DEFINES_MODULE" => "YES",
     "HEADER_SEARCH_PATHS" => [
@@ -93,5 +96,66 @@ Pod::Spec.new do |s|
       "\"$(PODS_ROOT)/#{worklets_config[:react_native_common_dir]}/jsitooling\"",
     ].join(' '),
   }
+
+  # This prototype supports CocoaPods iOS builds only; SwiftPM is unchanged.
+  # Select at pod-install time: WORKLETS_RUST_PROTOTYPE=1 bundle exec pod install.
+  # Rust uses release even when the surrounding C++ configuration is Debug.
+  if rust_prototype
+    rust_output_dir = '$(PODS_CONFIGURATION_BUILD_DIR)/RNWorkletsRust'
+    s.preserve_paths = ['rust-runtime/**/*', 'scripts/build-rust-runtime.sh']
+    pod_target_xcconfig.merge!({
+      'OTHER_CFLAGS' => "#{pod_target_xcconfig['OTHER_CFLAGS']} -DWORKLETS_RUST_PROTOTYPE=1",
+      'HEADER_SEARCH_PATHS' => "#{pod_target_xcconfig['HEADER_SEARCH_PATHS']} \"$(PODS_TARGET_SRCROOT)/rust-runtime/include\"",
+      'LIBRARY_SEARCH_PATHS' => "$(inherited) \"#{rust_output_dir}\"",
+      # Cargo reads the toolchain/sysroot and writes incremental build artifacts.
+      'ENABLE_USER_SCRIPT_SANDBOXING' => 'NO',
+    })
+    # The pod target's before-compile phase completes before dependent targets
+    # link. Propagate the archive's search path for static pods as well as link
+    # it into dynamic frameworks through CocoaPods' normal library handling.
+    s.libraries = ['worklets_rust_runtime', 'iconv', 'resolv']
+    s.user_target_xcconfig = {
+      'LIBRARY_SEARCH_PATHS' => "$(inherited) \"#{rust_output_dir}\"",
+    }
+    s.script_phase = {
+      :name => 'Build Worklets Rust runtime',
+      :execution_position => :before_compile,
+      :shell_path => '/bin/bash',
+      :always_out_of_date => '1',
+      :input_files => [
+        '$(PODS_TARGET_SRCROOT)/scripts/build-rust-runtime.sh',
+        '$(PODS_TARGET_SRCROOT)/rust-runtime/Cargo.toml',
+        '$(PODS_TARGET_SRCROOT)/rust-runtime/Cargo.lock',
+      ],
+      :output_files => ["#{rust_output_dir}/libworklets_rust_runtime.a"],
+      :script => <<-'SCRIPT',
+set -euo pipefail
+case "${PLATFORM_NAME}" in
+  iphoneos|iphonesimulator) ;;
+  *) echo "[Worklets Rust] Only CocoaPods iOS device/simulator builds are supported." >&2; exit 1 ;;
+esac
+if [[ -z "${ARCHS:-}" ]]; then
+  echo "[Worklets Rust] Xcode did not supply ARCHS." >&2
+  exit 1
+fi
+output_dir="${PODS_CONFIGURATION_BUILD_DIR}/RNWorkletsRust"
+archives=()
+for arch in ${ARCHS}; do
+  /bin/bash "${PODS_TARGET_SRCROOT}/scripts/build-rust-runtime.sh" \
+    --platform ios --sdk "${PLATFORM_NAME}" --arch "$arch" \
+    --output-dir "$output_dir/$arch"
+  archives+=("$output_dir/$arch/libworklets_rust_runtime.a")
+done
+xcrun lipo -create "${archives[@]}" -output "$output_dir/libworklets_rust_runtime.a.tmp"
+mv -f "$output_dir/libworklets_rust_runtime.a.tmp" "$output_dir/libworklets_rust_runtime.a"
+SCRIPT
+    }
+  end
+  if cpp_o3 == '1'
+    pod_target_xcconfig['WORKLETS_CPP_EXPERIMENT_FLAGS[config=*Release*]'] = '-O3'
+    inherited_cpp = pod_target_xcconfig.fetch('OTHER_CPLUSPLUSFLAGS', '$(inherited)')
+    pod_target_xcconfig['OTHER_CPLUSPLUSFLAGS'] = "#{inherited_cpp} $(WORKLETS_CPP_EXPERIMENT_FLAGS)"
+  end
+  s.pod_target_xcconfig = pod_target_xcconfig
   
 end

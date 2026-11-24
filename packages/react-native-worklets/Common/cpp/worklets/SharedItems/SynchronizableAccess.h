@@ -4,10 +4,22 @@
 #include <mutex>
 #include <thread>
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+#include <worklets_rust_synchronizable.h>
+#endif
+
 namespace worklets {
 
 class SynchronizableAccess {
  public:
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  SynchronizableAccess() : rustAccess_(worklets_rust_access_new()) {}
+  ~SynchronizableAccess() {
+    worklets_rust_access_release(rustAccess_);
+  }
+  SynchronizableAccess(const SynchronizableAccess &) = delete;
+  SynchronizableAccess &operator=(const SynchronizableAccess &) = delete;
+#endif
   /**
    * Allows you to imperatively lock the synchronizable to perform a
    * transaction.
@@ -31,6 +43,9 @@ class SynchronizableAccess {
   void setBlockingAfter();
 
  private:
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  WorkletsRustAccess *rustAccess_;
+#else
   int blockingReaders_{0};
   int dirtyWriters_{0};
   bool blockingWriter_{false};
@@ -38,6 +53,7 @@ class SynchronizableAccess {
   std::thread::id imperativeOwner_{};
   std::mutex accessLock_;
   std::condition_variable queue_;
+#endif
 };
 
 } // namespace worklets

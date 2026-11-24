@@ -156,6 +156,29 @@ const ONLY =
     : null;
 const CONNECT_TIMEOUT_MS = Number(args['connect-timeout'] ?? 600) * 1000;
 const IDLE_TIMEOUT_MS = Number(args['idle-timeout'] ?? 600) * 1000;
+const START_DELAY_MS = profilingDelay('start-delay-ms');
+const FINISH_DELAY_MS = profilingDelay('finish-delay-ms');
+
+function profilingDelay(name: string): number {
+  const value = Number(args[name] ?? 0);
+  if (
+    args[name] === true ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > 60000
+  ) {
+    throw new Error(`--${name} must be an integer between 0 and 60000`);
+  }
+  return value;
+}
+
+function memoryPhase(phase: string) {
+  if (START_DELAY_MS || FINISH_DELAY_MS) {
+    console.log(
+      `[runtime-tests] memory-phase ${JSON.stringify({ phase, timestampMs: Date.now() })}`
+    );
+  }
+}
 const AFTER_SUITE =
   typeof args['after-suite'] === 'string' ? args['after-suite'] : null;
 const SHOULD_LAUNCH = args.launch === true || args.launch === '';
@@ -238,6 +261,8 @@ let exitCode = 1;
 let runFinished = false;
 let connectTimer: ReturnType<typeof setTimeout> | null = null;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
+let profilingTimer: ReturnType<typeof setTimeout> | null = null;
+let finishDelayPending = false;
 let metroChild: ChildProcess | null = null;
 let androidSerial: string | null = null;
 let androidLaunchSerial: string | null = null;
@@ -741,6 +766,15 @@ wss.on('connection', (socket) => {
   });
 
   socket.on('close', () => {
+    if (finishDelayPending) {
+      // The reporter closes after done; keep the process alive for OS sampling.
+      client = null;
+      clearTimer('idle');
+      console.log(
+        '[runtime-tests] reporter disconnected; finishing memory observation window'
+      );
+      return;
+    }
     if (reloadInProgress) {
       reloadInProgress = false;
       client = null;
@@ -853,15 +887,36 @@ function onHello(msg: Partial<HelloMessage>) {
       `[runtime-tests] resuming after reload with: ${only.join(', ')}`
     );
     resumeFromSuite = null;
-  } else {
-    runStartedAt = Date.now();
   }
-  send({
-    type: 'start',
-    ...(only ? { only } : {}),
-    ...(FULL ? { full: true } : {}),
-  });
-  console.log('[runtime-tests] start sent, running tests…');
+  if (profilingTimer) clearTimeout(profilingTimer);
+  const startingClient = client;
+  const start = () => {
+    profilingTimer = null;
+    if (
+      shutdownStarted ||
+      runFinished ||
+      client !== startingClient ||
+      !client ||
+      client.readyState !== client.OPEN
+    )
+      return;
+    if (!runStartedAt) runStartedAt = Date.now();
+    memoryPhase('workload');
+    resetIdleTimer();
+    send({
+      type: 'start',
+      ...(only ? { only } : {}),
+      ...(FULL ? { full: true } : {}),
+    });
+    console.log('[runtime-tests] start sent, running tests…');
+  };
+  if (START_DELAY_MS) {
+    clearTimer('idle');
+    memoryPhase('baseline');
+    profilingTimer = setTimeout(start, START_DELAY_MS);
+  } else {
+    start();
+  }
 }
 
 function suitesToResume(): string[] | null {
@@ -978,6 +1033,7 @@ function runAfterSuiteCommand(
 }
 
 function onDone(msg: Partial<DoneMessage>) {
+  if (runFinished) return;
   msg.passed = Number(msg.passed ?? 0) + resultsBeforeReload.passed;
   msg.failed = Number(msg.failed ?? 0) + resultsBeforeReload.failed;
   msg.skipped = Number(msg.skipped ?? 0) + resultsBeforeReload.skipped;
@@ -1008,10 +1064,23 @@ function onDone(msg: Partial<DoneMessage>) {
   reportRunToGitHub(msg, failures);
   exitCode = Number(msg.failed) > 0 ? 1 : 0;
   runFinished = true;
-  if (client) {
-    client.close();
+  const finish = () => {
+    finishDelayPending = false;
+    profilingTimer = null;
+    memoryPhase('finished');
+    if (client) {
+      client.close();
+    } else {
+      shutdown(exitCode);
+    }
+  };
+  memoryPhase('settle');
+  if (FINISH_DELAY_MS) {
+    finishDelayPending = true;
+    clearTimer('idle');
+    profilingTimer = setTimeout(finish, FINISH_DELAY_MS);
   } else {
-    shutdown(exitCode);
+    finish();
   }
 }
 
@@ -1807,6 +1876,7 @@ function shutdown(code: number) {
     return;
   }
   shutdownStarted = true;
+  if (profilingTimer) clearTimeout(profilingTimer);
   printSanitizerReports();
   clearTimer('connect');
   clearTimer('idle');
@@ -2497,6 +2567,9 @@ Ports and timeouts
                             launch as RUNTIME_TESTS_WS_URL.
   --connect-timeout <secs>  Wait for the app to connect. Default: 600.
   --idle-timeout <secs>     Give up after this much silence. Default: 600.
+
+  --start-delay-ms <ms>     Idle before tests for memory profiling (0–60000). Default: 0.
+  --finish-delay-ms <ms>    Wait after tests before driver shutdown (0–60000). Default: 0.
 
   --help                    Show this message.
 

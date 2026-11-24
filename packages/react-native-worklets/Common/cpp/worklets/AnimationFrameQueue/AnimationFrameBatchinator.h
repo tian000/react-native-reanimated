@@ -1,7 +1,6 @@
 #pragma once
 
 #include <jsi/jsi.h>
-#include <worklets/SharedItems/Serializable/Serializable.h>
 #include <worklets/WorkletRuntime/RuntimeBindings.h>
 #include <worklets/WorkletRuntime/WorkletRuntime.h>
 
@@ -12,6 +11,10 @@
 #include <vector>
 
 namespace worklets {
+
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+struct RustAnimationFrameState;
+#endif
 
 class AnimationFrameBatchinator : public std::enable_shared_from_this<AnimationFrameBatchinator> {
  public:
@@ -28,9 +31,13 @@ class AnimationFrameBatchinator : public std::enable_shared_from_this<AnimationF
   void flush();
   std::vector<std::shared_ptr<const jsi::Function>> pullCallbacks();
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  std::shared_ptr<RustAnimationFrameState> batchState_;
+#else
   std::vector<std::shared_ptr<const jsi::Function>> callbacks_{};
   std::mutex callbacksMutex_{};
   std::atomic_bool flushRequested_{};
+#endif
   std::shared_ptr<WorkletRuntime> uiWorkletRuntime_;
   std::function<void(std::function<void(const double)>)> requestAnimationFrame_;
 };

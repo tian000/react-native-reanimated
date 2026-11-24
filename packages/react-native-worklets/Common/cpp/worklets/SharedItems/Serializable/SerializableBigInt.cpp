@@ -8,11 +8,15 @@ using namespace facebook;
 namespace worklets {
 
 jsi::Value SerializableBigInt::toJSValue(jsi::Runtime &rt) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  return data_.toJSValue(rt);
+#else
   if (fastValue_.has_value()) {
     return jsi::BigInt::fromInt64(rt, fastValue_.value());
   } else {
     return rt.global().getPropertyAsFunction(rt, "BigInt").call(rt, jsi::String::createFromUtf8(rt, slowValue_));
   }
+#endif
 }
 
 jsi::Value makeSerializableBigInt(jsi::Runtime &rt, const jsi::BigInt &bigint) {

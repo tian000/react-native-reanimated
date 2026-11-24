@@ -10,6 +10,9 @@ using namespace facebook;
 namespace worklets {
 
 jsi::Value SerializableError::toJSValue(jsi::Runtime &rt) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  return data_.toJSValue(rt);
+#else
   auto error = rt.global()
                    .getPropertyAsFunction(rt, "Error")
                    .callAsConstructor(rt, jsi::String::createFromUtf8(rt, message_))
@@ -24,6 +27,7 @@ jsi::Value SerializableError::toJSValue(jsi::Runtime &rt) {
   }
 
   return error;
+#endif
 }
 
 jsi::Value makeSerializableError(

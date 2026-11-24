@@ -165,7 +165,7 @@ class Networking::RequestListener final : public NetworkRequestListener {
 
  private:
   void emitProgress(const char *type, const int64_t loaded, const int64_t total) {
-    if (record_->settled.load()) {
+    if (record_->isSettled()) {
       return;
     }
     emitEvent(record_->weakRuntime, callback_, type, [loaded, total](jsi::Runtime &rt) {
@@ -177,7 +177,7 @@ class Networking::RequestListener final : public NetworkRequestListener {
   }
 
   bool settle() {
-    if (record_->settled.exchange(true)) {
+    if (!record_->settle()) {
       return true;
     }
     if (const auto networking = weakNetworking_.lock()) {
@@ -213,7 +213,7 @@ class Networking::SocketListener final : public WebSocketListener {
   }
 
   void onOpen(std::string &&protocol, std::string &&extensions) override {
-    if (record_->settled.load()) {
+    if (record_->isSettled()) {
       return;
     }
     emitEvent(
@@ -229,7 +229,7 @@ class Networking::SocketListener final : public WebSocketListener {
   }
 
   void onFlushed(const int64_t bytes) override {
-    if (record_->settled.load()) {
+    if (record_->isSettled()) {
       return;
     }
     emitEvent(record_->weakRuntime, callback_, "flushed", [bytes](jsi::Runtime &rt) {
@@ -240,7 +240,7 @@ class Networking::SocketListener final : public WebSocketListener {
   }
 
   void onTextMessage(std::string &&message) override {
-    if (record_->settled.load()) {
+    if (record_->isSettled()) {
       return;
     }
     emitEvent(record_->weakRuntime, callback_, "message", [message = std::move(message)](jsi::Runtime &rt) {
@@ -251,7 +251,7 @@ class Networking::SocketListener final : public WebSocketListener {
   }
 
   void onBinaryMessage(std::vector<uint8_t> &&message) override {
-    if (record_->settled.load()) {
+    if (record_->isSettled()) {
       return;
     }
     emitEvent(record_->weakRuntime, callback_, "message", [message = std::move(message)](jsi::Runtime &rt) mutable {
@@ -262,7 +262,7 @@ class Networking::SocketListener final : public WebSocketListener {
   }
 
   void onError(std::string &&message) override {
-    if (record_->settled.load()) {
+    if (record_->isSettled()) {
       return;
     }
     emitEvent(record_->weakRuntime, callback_, "error", [message = std::move(message)](jsi::Runtime &rt) {
@@ -273,7 +273,7 @@ class Networking::SocketListener final : public WebSocketListener {
   }
 
   void onClose(const uint16_t code, std::string &&reason, const bool wasClean) override {
-    if (record_->settled.exchange(true)) {
+    if (!record_->settle()) {
       return;
     }
     if (const auto networking = weakNetworking_.lock()) {
@@ -319,12 +319,20 @@ uint64_t Networking::sendRequest(jsi::Runtime &rt, const jsi::Object &config, js
       .withCredentials = config.getProperty(rt, "withCredentials").asBool(),
   };
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  uint64_t requestId;
+  NetworkRecord state(
+      worklets_rust_networking_insert(networking_.get(), false, workletRuntime->getRuntimeId(), &requestId),
+      worklets_rust_network_record_release);
+  const auto record = std::make_shared<RequestRecord>(weakRuntime, std::move(state));
+#else
   const auto requestId = nextRequestId_.fetch_add(1);
   const auto record = std::make_shared<RequestRecord>(weakRuntime, workletRuntime->getRuntimeId());
   {
     const std::lock_guard<std::mutex> lock(requestsMutex_);
     requests_.emplace(requestId, record);
   }
+#endif
 
   backend_->sendRequest(
       requestId,
@@ -343,6 +351,11 @@ void Networking::abortRequest(jsi::Runtime &rt, const uint64_t requestId) {
   if (!workletRuntime) {
     return;
   }
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  if (!worklets_rust_networking_owns(networking_.get(), false, requestId, workletRuntime->getRuntimeId())) {
+    return;
+  }
+#else
   {
     const std::lock_guard<std::mutex> lock(requestsMutex_);
     const auto record = requests_.find(requestId);
@@ -350,10 +363,14 @@ void Networking::abortRequest(jsi::Runtime &rt, const uint64_t requestId) {
       return;
     }
   }
+#endif
   backend_->abortRequest(requestId);
 }
 
 void Networking::abortAllForRuntime(const RuntimeData::RuntimeId runtimeId) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  const auto requestIds = networkIds(false, false, runtimeId);
+#else
   std::vector<uint64_t> requestIds;
   {
     const std::lock_guard<std::mutex> lock(requestsMutex_);
@@ -363,9 +380,13 @@ void Networking::abortAllForRuntime(const RuntimeData::RuntimeId runtimeId) {
       }
     }
   }
+#endif
   for (const auto requestId : requestIds) {
     backend_->abortRequest(requestId);
   }
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  const auto socketIds = networkIds(true, false, runtimeId);
+#else
   std::vector<uint64_t> socketIds;
   {
     const std::lock_guard<std::mutex> lock(socketsMutex_);
@@ -375,12 +396,16 @@ void Networking::abortAllForRuntime(const RuntimeData::RuntimeId runtimeId) {
       }
     }
   }
+#endif
   for (const auto socketId : socketIds) {
     backend_->closeWebSocket(socketId, static_cast<uint16_t>(WebSocketCloseCode::NoStatusReceived), "");
   }
 }
 
 void Networking::abortAll() {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  const auto requestIds = networkIds(false, true, 0);
+#else
   std::vector<uint64_t> requestIds;
   {
     const std::lock_guard<std::mutex> lock(requestsMutex_);
@@ -389,9 +414,13 @@ void Networking::abortAll() {
       requestIds.push_back(requestId);
     }
   }
+#endif
   for (const auto requestId : requestIds) {
     backend_->abortRequest(requestId);
   }
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  const auto socketIds = networkIds(true, true, 0);
+#else
   std::vector<uint64_t> socketIds;
   {
     const std::lock_guard<std::mutex> lock(socketsMutex_);
@@ -400,6 +429,7 @@ void Networking::abortAll() {
       socketIds.push_back(socketId);
     }
   }
+#endif
   for (const auto socketId : socketIds) {
     backend_->closeWebSocket(socketId, static_cast<uint16_t>(WebSocketCloseCode::NoStatusReceived), "");
   }
@@ -437,12 +467,20 @@ uint64_t Networking::connectWebSocket(jsi::Runtime &rt, const jsi::Object &confi
       .headers = parseHeaders(rt, config),
   };
 
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  uint64_t socketId;
+  NetworkRecord state(
+      worklets_rust_networking_insert(networking_.get(), true, workletRuntime->getRuntimeId(), &socketId),
+      worklets_rust_network_record_release);
+  const auto record = std::make_shared<RequestRecord>(weakRuntime, std::move(state));
+#else
   const auto socketId = nextSocketId_.fetch_add(1);
   const auto record = std::make_shared<RequestRecord>(weakRuntime, workletRuntime->getRuntimeId());
   {
     const std::lock_guard<std::mutex> lock(socketsMutex_);
     sockets_.emplace(socketId, record);
   }
+#endif
 
   backend_->connectWebSocket(
       socketId,
@@ -479,19 +517,45 @@ bool Networking::ownsSocket(jsi::Runtime &rt, const uint64_t socketId) {
   if (!workletRuntime) {
     return false;
   }
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  return worklets_rust_networking_owns(networking_.get(), true, socketId, workletRuntime->getRuntimeId());
+#else
   const std::lock_guard<std::mutex> lock(socketsMutex_);
   const auto record = sockets_.find(socketId);
   return record != sockets_.end() && record->second->runtimeId == workletRuntime->getRuntimeId();
+#endif
 }
 
 void Networking::unregisterSocket(const uint64_t socketId) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  worklets_rust_networking_remove(networking_.get(), true, socketId);
+#else
   const std::lock_guard<std::mutex> lock(socketsMutex_);
   sockets_.erase(socketId);
+#endif
 }
 
 void Networking::unregisterRequest(const uint64_t requestId) {
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+  worklets_rust_networking_remove(networking_.get(), false, requestId);
+#else
   const std::lock_guard<std::mutex> lock(requestsMutex_);
   requests_.erase(requestId);
+#endif
 }
+
+#if defined(WORKLETS_RUST_PROTOTYPE) && WORKLETS_RUST_PROTOTYPE
+std::vector<uint64_t> Networking::networkIds(bool socket, bool all, RuntimeData::RuntimeId runtimeId) {
+  const std::unique_ptr<WorkletsRustNetworkIds, decltype(&worklets_rust_network_ids_release)> ids(
+      worklets_rust_networking_ids(networking_.get(), socket, all, runtimeId), worklets_rust_network_ids_release);
+  std::vector<uint64_t> result;
+  const auto count = worklets_rust_network_ids_len(ids.get());
+  result.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    result.push_back(worklets_rust_network_ids_get(ids.get(), i));
+  }
+  return result;
+}
+#endif
 
 } // namespace worklets
