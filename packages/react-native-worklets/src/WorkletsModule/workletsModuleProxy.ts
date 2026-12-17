@@ -173,7 +173,8 @@ export interface WorkletsModuleProxy {
 
   runOnUISync<TValue, TReturn>(
     serializable: SerializableRef<TValue>,
-    scheduleStack: string | undefined
+    scheduleStack: string | undefined,
+    args?: SerializableRef<unknown[]>
   ): TReturn;
 
   createWorkletRuntime(
@@ -192,7 +193,8 @@ export interface WorkletsModuleProxy {
     worklet: SerializableRef<TValue>,
     scheduleStack?: string,
     resolve?: SerializableRef,
-    reject?: SerializableRef
+    reject?: SerializableRef,
+    args?: SerializableRef<unknown[]>
   ): void;
 
   scheduleOnRuntimeWithId<TValue>(
@@ -200,7 +202,8 @@ export interface WorkletsModuleProxy {
     worklet: SerializableRef<TValue>,
     scheduleStack?: string,
     resolve?: SerializableRef,
-    reject?: SerializableRef
+    reject?: SerializableRef,
+    args?: SerializableRef<unknown[]>
   ): void;
 
   abortWorkletRuntime(runtimeId: number): boolean;
@@ -208,13 +211,15 @@ export interface WorkletsModuleProxy {
   runOnRuntimeSync<TValue, TReturn>(
     workletRuntime: WorkletRuntime,
     worklet: SerializableRef<TValue>,
-    scheduleStack?: string
+    scheduleStack?: string,
+    args?: SerializableRef<unknown[]>
   ): TReturn;
 
   runOnRuntimeSyncWithId<TValue, TReturn>(
     runtimeId: number,
     worklet: SerializableRef<TValue>,
-    scheduleStack?: string
+    scheduleStack?: string,
+    args?: SerializableRef<unknown[]>
   ): TReturn;
 
   handlePromise<TValue>(

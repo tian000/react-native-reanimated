@@ -3,10 +3,7 @@
 import { isBundleModeEnabled } from './debug/bundleMode';
 import { getStaticFeatureFlag } from './featureFlags/featureFlags';
 import { addNoBundleModeGuardImplementation } from './guardImplementation';
-import {
-  createSerializable,
-  makeShareableCloneOnUIRecursive,
-} from './memory/serializable';
+import { createSerializable } from './memory/serializable';
 import type { RemoteFunction, SerializableRef } from './memory/types';
 import { RuntimeKind } from './runtimeKind';
 import type { WorkletFunction, WorkletImport } from './types';
@@ -173,12 +170,9 @@ export function runOnUISync<Args extends unknown[], ReturnValue>(
   ...args: Args
 ): ReturnValue {
   return WorkletsModule.runOnUISync(
-    createSerializable(() => {
-      'worklet';
-      const result = worklet(...args);
-      return makeShareableCloneOnUIRecursive(result);
-    }),
-    SHOULD_CAPTURE_SCHEDULE_STACK ? (new Error().stack ?? '') : undefined
+    createSerializable(worklet),
+    SHOULD_CAPTURE_SCHEDULE_STACK ? (new Error().stack ?? '') : undefined,
+    args.length > 0 ? createSerializable(args) : undefined
   );
 }
 

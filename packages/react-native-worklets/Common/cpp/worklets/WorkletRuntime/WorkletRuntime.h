@@ -13,10 +13,12 @@
 #include <worklets/Tools/JSLogger.h>
 #include <worklets/Tools/JSScheduler.h>
 #include <worklets/Tools/ScriptBuffer.h>
+#include <worklets/WorkletRuntime/BundleCodeCache.h>
 #include <worklets/WorkletRuntime/RuntimeBindings.h>
 #include <worklets/WorkletRuntime/RuntimeData.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -24,6 +26,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace worklets {
@@ -44,6 +47,9 @@ concept RuntimeJob = !RuntimeCallable<TJob> && requires(TJob &&job, jsi::Runtime
 
 template <typename TResult>
 concept SyncCallResult = std::is_same_v<TResult, jsi::Value> || std::is_same_v<TResult, std::shared_ptr<Serializable>>;
+
+using SyncReturnValue =
+    std::variant<std::monostate, std::nullptr_t, bool, double, std::shared_ptr<Serializable>>;
 
 /**
  * Forward declaration to avoid circular dependencies.
@@ -78,6 +84,17 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
   void schedule(std::shared_ptr<SerializableWorklet> worklet, std::shared_ptr<void> dropGuard = nullptr) const;
 
   /**
+   * Schedules a serialized callable (worklet or bundle import) with optional
+   * arguments to run asynchronously.
+   *
+   * Runs a single microtask checkpoint on completion.
+   */
+  void schedule(
+      std::shared_ptr<Serializable> worklet,
+      std::shared_ptr<SerializableArray> args,
+      std::shared_ptr<void> dropGuard = nullptr) const;
+
+  /**
    * Schedules a batch of serialized worklets to run asynchronously.
    *
    * Runs a single microtask checkpoint on completion of the batch.
@@ -94,6 +111,12 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
    */
   void scheduleWithStack(
       std::shared_ptr<SerializableWorklet> worklet,
+      std::optional<std::string> scheduleStack,
+      std::shared_ptr<void> dropGuard = nullptr) const;
+
+  void scheduleWithStack(
+      std::shared_ptr<Serializable> worklet,
+      std::shared_ptr<SerializableArray> args,
       std::optional<std::string> scheduleStack,
       std::shared_ptr<void> dropGuard = nullptr) const;
 
@@ -209,6 +232,21 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
     auto lock = acquireRuntimeLock();
     return runSyncImpl<MicrotaskCheckpoint::Run, std::shared_ptr<Serializable>>(callable, std::forward<TArgs>(args)...);
   }
+
+  /**
+   * Synchronously invokes a serialized callable (worklet or bundle import) with
+   * optional arguments, drains microtasks, and returns the result directly (zero
+   * serialization overhead for primitives, falling back to `__serializer` for
+   * objects/strings).
+   */
+  SyncReturnValue runSyncAndDrainMicrotasksDirect(
+      const std::shared_ptr<Serializable> &callable,
+      const std::shared_ptr<SerializableArray> &args
+#ifndef NDEBUG
+      ,
+      const std::optional<std::string> &scheduleStack = std::nullopt
+#endif // NDEBUG
+  ) const;
 
 #ifndef NDEBUG
   /**
@@ -531,6 +569,7 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
   const std::string name_;
   std::shared_ptr<AsyncQueue> queue_;
   std::shared_ptr<EventLoop> eventLoop_;
+  std::shared_ptr<RuntimeBundleCodeCache> bundleCodeCache_;
   std::atomic_bool aborted_{false};
   const std::shared_ptr<RuntimeTaskState> taskState_{std::make_shared<RuntimeTaskState>()};
   std::weak_ptr<Networking> networking_;
