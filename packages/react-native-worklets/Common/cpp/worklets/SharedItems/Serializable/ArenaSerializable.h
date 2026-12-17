@@ -3,6 +3,7 @@
 #include <jsi/jsi.h>
 #include <worklets/SharedItems/Serializable/ArenaAllocator.h>
 #include <worklets/SharedItems/Serializable/Serializable.h>
+#include <worklets/SharedItems/Serializable/SerializableArrayBuffer.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,8 @@
 #include <vector>
 
 namespace worklets {
+
+class PropNameCache;
 
 enum class ArenaNodeKind : uint8_t {
   Undefined,
@@ -115,7 +118,7 @@ struct ArenaArrayData {
 };
 
 struct ArenaBufferData {
-  ArenaVector<uint8_t> bytes;
+  std::shared_ptr<OwnedMutableBuffer> buffer;
   bool hasViewMetadata{false};
   ArenaString viewTypeName;
   size_t byteOffset{0};
@@ -176,23 +179,25 @@ class ArenaSerializable : public Serializable {
 
   [[nodiscard]] uint32_t addBuffer(const uint8_t *data, size_t size) {
     const auto idx = static_cast<uint32_t>(buffers_.size());
-    ArenaVector<uint8_t> bytes(allocator<uint8_t>());
-    if (size > 0 && data != nullptr) {
-      bytes.assign(data, data + size);
-    }
-    buffers_.push_back(ArenaBufferData{std::move(bytes), false, ArenaString(allocator<char>()), 0, 0});
+    auto buf = size == 0 || data == nullptr
+        ? std::make_shared<OwnedMutableBuffer>(std::vector<uint8_t>{})
+        : std::make_shared<OwnedMutableBuffer>(data, size);
+    buffers_.push_back(ArenaBufferData{std::move(buf), false, ArenaString(allocator<char>()), 0, 0});
     return idx;
   }
 
   [[nodiscard]] uint32_t
   addBufferView(const uint8_t *data, size_t size, std::string_view viewTypeName, size_t byteOffset, size_t length) {
     const auto idx = static_cast<uint32_t>(buffers_.size());
-    ArenaVector<uint8_t> bytes(allocator<uint8_t>());
-    if (size > 0 && data != nullptr) {
-      bytes.assign(data, data + size);
-    }
+    auto buf = size == 0 || data == nullptr
+        ? std::make_shared<OwnedMutableBuffer>(std::vector<uint8_t>{})
+        : std::make_shared<OwnedMutableBuffer>(data, size);
     buffers_.push_back(ArenaBufferData{
-        std::move(bytes), true, ArenaString(viewTypeName.data(), viewTypeName.size(), allocator<char>()), byteOffset, length});
+        std::move(buf),
+        true,
+        ArenaString(viewTypeName.data(), viewTypeName.size(), allocator<char>()),
+        byteOffset,
+        length});
     return idx;
   }
 
@@ -218,8 +223,10 @@ class ArenaSerializable : public Serializable {
   [[nodiscard]] std::vector<facebook::jsi::Value> toJSIValueArray(facebook::jsi::Runtime &rt) const;
 
  private:
-  [[nodiscard]] facebook::jsi::Value materializeNode(facebook::jsi::Runtime &rt, const ArenaNode &node) const;
-  [[nodiscard]] facebook::jsi::Value materializeObject(facebook::jsi::Runtime &rt, const ArenaObjectData &obj) const;
+  [[nodiscard]] facebook::jsi::Value
+  materializeNode(facebook::jsi::Runtime &rt, const ArenaNode &node, PropNameCache *propNameCache) const;
+  [[nodiscard]] facebook::jsi::Value
+  materializeObject(facebook::jsi::Runtime &rt, const ArenaObjectData &obj, PropNameCache *propNameCache) const;
   [[nodiscard]] facebook::jsi::Value materializeBuffer(facebook::jsi::Runtime &rt, const ArenaBufferData &buf) const;
 
   // IMPORTANT: arena_ MUST be declared first so all arena-backed containers

@@ -1,9 +1,10 @@
 #include <jsi/jsi.h>
 #include <worklets/SharedItems/Serializable/ArenaSerializable.h>
+#include <worklets/SharedItems/Serializable/PropNameCache.h>
 #include <worklets/SharedItems/Serializable/SerializableArray.h>
 
-#include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 using namespace facebook;
@@ -35,23 +36,26 @@ void defineOwnDataProperty(
 } // namespace
 
 jsi::Value ArenaSerializable::toJSValue(jsi::Runtime &rt) {
-  return materializeNode(rt, root_);
+  auto propNameCache = objects_.empty() ? nullptr : PropNameCache::forRuntime(rt);
+  return materializeNode(rt, root_, propNameCache.get());
 }
 
 std::vector<jsi::Value> ArenaSerializable::toJSIValueArray(jsi::Runtime &rt) const {
   if (root_.kind != ArenaNodeKind::Array) {
     throw std::runtime_error("[Worklets] Expected ArenaSerializable root to be an array.");
   }
+  auto propNameCache = objects_.empty() ? nullptr : PropNameCache::forRuntime(rt);
   const auto &elements = arrays_[root_.payload.index].elements;
   std::vector<jsi::Value> args;
   args.reserve(elements.size());
   for (const auto &elem : elements) {
-    args.push_back(materializeNode(rt, elem));
+    args.push_back(materializeNode(rt, elem, propNameCache.get()));
   }
   return args;
 }
 
-jsi::Value ArenaSerializable::materializeNode(jsi::Runtime &rt, const ArenaNode &node) const {
+jsi::Value
+ArenaSerializable::materializeNode(jsi::Runtime &rt, const ArenaNode &node, PropNameCache *propNameCache) const {
   switch (node.kind) {
     case ArenaNodeKind::Undefined:
       return jsi::Value::undefined();
@@ -70,12 +74,12 @@ jsi::Value ArenaSerializable::materializeNode(jsi::Runtime &rt, const ArenaNode 
       const size_t size = elements.size();
       auto arr = jsi::Array(rt, size);
       for (size_t i = 0; i < size; ++i) {
-        arr.setValueAtIndex(rt, i, materializeNode(rt, elements[i]));
+        arr.setValueAtIndex(rt, i, materializeNode(rt, elements[i], propNameCache));
       }
       return arr;
     }
     case ArenaNodeKind::Object:
-      return materializeObject(rt, objects_[node.payload.index]);
+      return materializeObject(rt, objects_[node.payload.index], propNameCache);
     case ArenaNodeKind::ArrayBuffer:
       return materializeBuffer(rt, buffers_[node.payload.index]);
     case ArenaNodeKind::External:
@@ -84,16 +88,21 @@ jsi::Value ArenaSerializable::materializeNode(jsi::Runtime &rt, const ArenaNode 
   return jsi::Value::undefined();
 }
 
-jsi::Value ArenaSerializable::materializeObject(jsi::Runtime &rt, const ArenaObjectData &objData) const {
+jsi::Value ArenaSerializable::materializeObject(
+    jsi::Runtime &rt,
+    const ArenaObjectData &objData,
+    PropNameCache *propNameCache) const {
   auto obj = jsi::Object(rt);
-  for (const auto &entry : objData.entries) {
-    if (entry.key == "__proto__") [[unlikely]] {
-      defineOwnDataProperty(rt, obj, entry.key, materializeNode(rt, entry.value));
-    } else {
-      obj.setProperty(
-          rt,
-          jsi::String::createFromUtf8(rt, reinterpret_cast<const uint8_t *>(entry.key.data()), entry.key.size()),
-          materializeNode(rt, entry.value));
+  if (!objData.entries.empty()) {
+    for (const auto &entry : objData.entries) {
+      if (entry.key == "__proto__") [[unlikely]] {
+        defineOwnDataProperty(rt, obj, entry.key, materializeNode(rt, entry.value, propNameCache));
+      } else {
+        obj.setProperty(
+            rt,
+            propNameCache->get(rt, std::string_view(entry.key.data(), entry.key.size())),
+            materializeNode(rt, entry.value, propNameCache));
+      }
     }
   }
   if (objData.nativeStateIndex >= 0) {
@@ -103,19 +112,21 @@ jsi::Value ArenaSerializable::materializeObject(jsi::Runtime &rt, const ArenaObj
 }
 
 jsi::Value ArenaSerializable::materializeBuffer(jsi::Runtime &rt, const ArenaBufferData &buf) const {
-  const auto size = static_cast<int>(buf.bytes.size());
-  auto arrayBuffer =
-      rt.global().getPropertyAsFunction(rt, "ArrayBuffer").callAsConstructor(rt, size).getObject(rt).getArrayBuffer(rt);
-  if (!buf.bytes.empty()) {
-    std::memcpy(arrayBuffer.data(rt), buf.bytes.data(), buf.bytes.size());
+  std::shared_ptr<jsi::MutableBuffer> targetBuffer;
+  if (buf.buffer->tryClaim()) {
+    targetBuffer = buf.buffer;
+  } else {
+    targetBuffer = std::make_shared<OwnedMutableBuffer>(buf.buffer->bytes());
   }
+
+  jsi::ArrayBuffer arrayBuffer(rt, std::move(targetBuffer));
   if (!buf.hasViewMetadata) {
     return arrayBuffer;
   }
 
   auto constructor = rt.global().getPropertyAsFunction(rt, buf.viewTypeName.c_str());
   return constructor.callAsConstructor(
-      rt, arrayBuffer, static_cast<double>(buf.byteOffset), static_cast<double>(buf.length));
+      rt, std::move(arrayBuffer), static_cast<double>(buf.byteOffset), static_cast<double>(buf.length));
 }
 
 std::shared_ptr<Serializable> extractSerializableArrayOrThrow(

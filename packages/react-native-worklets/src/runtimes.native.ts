@@ -13,10 +13,7 @@ import {
   setupConsoleForwarding,
   setupSerializer,
 } from './initializers/initializers';
-import {
-  createSerializable,
-  makeShareableCloneOnUIRecursive,
-} from './memory/serializable';
+import { createSerializable } from './memory/serializable';
 import { serializableMappingCache } from './memory/serializableMappingCache';
 import type { SerializableRef } from './memory/types';
 import { setupRunLoop } from './runLoop/workletRuntime';
@@ -31,6 +28,46 @@ import { WorkletsModule } from './WorkletsModule/NativeWorklets';
 
 const SHOULD_CAPTURE_SCHEDULE_STACK =
   __DEV__ && getStaticFeatureFlag('ENABLE_CROSS_RUNTIME_STACK_TRACES');
+
+function runAsyncRuntimeJobNoArgs<ReturnValue>(
+  workletFunction: WorkletFunction<[], ReturnValue>,
+  resolve: (value: ReturnValue | PromiseLike<ReturnValue>) => void,
+  reject: (reason: unknown) => void
+): void {
+  'worklet';
+  try {
+    const result = workletFunction();
+    const serializedResult = globalThis.__serializer(
+      result
+    ) as SerializableRef<ReturnValue>;
+    globalThis.__workletsModuleProxy.handlePromise(resolve, serializedResult);
+  } catch (error) {
+    const serializedError = globalThis.__serializer(error);
+    globalThis.__workletsModuleProxy.handlePromise(reject, serializedError);
+  }
+}
+
+function runAsyncRuntimeJob<Args extends unknown[], ReturnValue>(
+  workletFunction: WorkletFunction<Args, ReturnValue>,
+  workletArgs: Args,
+  resolve: (value: ReturnValue | PromiseLike<ReturnValue>) => void,
+  reject: (reason: unknown) => void
+): void {
+  'worklet';
+  try {
+    const result = workletFunction(...workletArgs);
+    const serializedResult = globalThis.__serializer(
+      result
+    ) as SerializableRef<ReturnValue>;
+    globalThis.__workletsModuleProxy.handlePromise(resolve, serializedResult);
+  } catch (error) {
+    const serializedError = globalThis.__serializer(error);
+    globalThis.__workletsModuleProxy.handlePromise(reject, serializedError);
+  }
+}
+
+let serializableRunAsyncRuntimeJobNoArgs: SerializableRef | undefined;
+let serializableRunAsyncRuntimeJob: SerializableRef | undefined;
 
 /**
  * The ID of the [UI Worklet
@@ -198,11 +235,11 @@ export function scheduleOnRuntime<Args extends unknown[], ReturnValue>(
 
   WorkletsModule.scheduleOnRuntime(
     workletRuntime,
-    createSerializable(() => {
-      'worklet';
-      worklet(...args);
-    }),
-    SHOULD_CAPTURE_SCHEDULE_STACK ? new Error().stack : undefined
+    createSerializable(worklet),
+    SHOULD_CAPTURE_SCHEDULE_STACK ? new Error().stack : undefined,
+    undefined,
+    undefined,
+    args.length > 0 ? createSerializable(args) : undefined
   );
 }
 
@@ -221,10 +258,13 @@ if (!isBundleModeEnabled()) {
 
     globalThis.__workletsModuleProxy.scheduleOnRuntime(
       workletRuntime,
-      globalThis.__serializer(() => {
-        'worklet';
-        worklet(...args);
-      })
+      globalThis.__serializer(worklet),
+      undefined,
+      undefined,
+      undefined,
+      args.length > 0
+        ? (globalThis.__serializer(args) as SerializableRef<unknown[]>)
+        : undefined
     );
   }
 
@@ -274,11 +314,11 @@ export function scheduleOnRuntimeWithId<Args extends unknown[], ReturnValue>(
 
   WorkletsModule.scheduleOnRuntimeWithId(
     runtimeId,
-    createSerializable(() => {
-      'worklet';
-      worklet(...args);
-    }),
-    SHOULD_CAPTURE_SCHEDULE_STACK ? new Error().stack : undefined
+    createSerializable(worklet),
+    SHOULD_CAPTURE_SCHEDULE_STACK ? new Error().stack : undefined,
+    undefined,
+    undefined,
+    args.length > 0 ? createSerializable(args) : undefined
   );
 }
 
@@ -297,10 +337,13 @@ if (!isBundleModeEnabled()) {
 
     globalThis.__workletsModuleProxy.scheduleOnRuntimeWithId(
       runtimeId,
-      globalThis.__serializer(() => {
-        'worklet';
-        worklet(...args);
-      })
+      globalThis.__serializer(worklet),
+      undefined,
+      undefined,
+      undefined,
+      args.length > 0
+        ? (globalThis.__serializer(args) as SerializableRef<unknown[]>)
+        : undefined
     );
   }
 
@@ -369,12 +412,9 @@ export function runOnRuntimeSync<Args extends unknown[], ReturnValue>(
 
   return WorkletsModule.runOnRuntimeSync(
     workletRuntime,
-    createSerializable(() => {
-      'worklet';
-      const result = worklet(...args);
-      return makeShareableCloneOnUIRecursive(result);
-    }),
-    SHOULD_CAPTURE_SCHEDULE_STACK ? new Error().stack : undefined
+    createSerializable(worklet),
+    SHOULD_CAPTURE_SCHEDULE_STACK ? new Error().stack : undefined,
+    args.length > 0 ? createSerializable(args) : undefined
   );
 }
 
@@ -419,12 +459,9 @@ export function runOnRuntimeSyncWithId<Args extends unknown[], ReturnValue>(
 
   return WorkletsModule.runOnRuntimeSyncWithId(
     runtimeId,
-    createSerializable(() => {
-      'worklet';
-      const result = worklet(...args);
-      return makeShareableCloneOnUIRecursive(result);
-    }),
-    SHOULD_CAPTURE_SCHEDULE_STACK ? new Error().stack : undefined
+    createSerializable(worklet),
+    SHOULD_CAPTURE_SCHEDULE_STACK ? new Error().stack : undefined,
+    args.length > 0 ? createSerializable(args) : undefined
   );
 }
 
@@ -468,7 +505,9 @@ export function runOnRuntimeAsync<Args extends unknown[], ReturnValue>(
   return new Promise<ReturnValue>((resolve, reject) => {
     if (__DEV__) {
       createSerializable(worklet);
-      createSerializable(args);
+      if (args.length > 0) {
+        createSerializable(args);
+      }
     }
 
     const scheduleStack = SHOULD_CAPTURE_SCHEDULE_STACK
@@ -478,31 +517,29 @@ export function runOnRuntimeAsync<Args extends unknown[], ReturnValue>(
     const serializableResolve = createSerializable(resolve);
     const serializableReject = createSerializable(reject);
 
-    WorkletsModule.scheduleOnRuntime(
-      workletRuntime,
-      createSerializable(() => {
-        'worklet';
-        try {
-          const result = worklet(...args);
-          const serializedResult = globalThis.__serializer(
-            result
-          ) as SerializableRef<ReturnValue>;
-          globalThis.__workletsModuleProxy.handlePromise(
-            resolve,
-            serializedResult
-          );
-        } catch (error) {
-          const serializedError = globalThis.__serializer(error);
-          globalThis.__workletsModuleProxy.handlePromise(
-            reject,
-            serializedError
-          );
-        }
-      }),
-      scheduleStack,
-      serializableResolve,
-      serializableReject
-    );
+    if (args.length === 0) {
+      serializableRunAsyncRuntimeJobNoArgs ??= createSerializable(
+        runAsyncRuntimeJobNoArgs
+      );
+      WorkletsModule.scheduleOnRuntime(
+        workletRuntime,
+        serializableRunAsyncRuntimeJobNoArgs,
+        scheduleStack,
+        serializableResolve,
+        serializableReject,
+        createSerializable([worklet, resolve, reject])
+      );
+    } else {
+      serializableRunAsyncRuntimeJob ??= createSerializable(runAsyncRuntimeJob);
+      WorkletsModule.scheduleOnRuntime(
+        workletRuntime,
+        serializableRunAsyncRuntimeJob,
+        scheduleStack,
+        serializableResolve,
+        serializableReject,
+        createSerializable([worklet, args, resolve, reject])
+      );
+    }
   });
 }
 
@@ -547,7 +584,9 @@ export function runOnRuntimeAsyncWithId<Args extends unknown[], ReturnValue>(
   return new Promise<ReturnValue>((resolve, reject) => {
     if (__DEV__) {
       createSerializable(worklet);
-      createSerializable(args);
+      if (args.length > 0) {
+        createSerializable(args);
+      }
     }
 
     const scheduleStack = SHOULD_CAPTURE_SCHEDULE_STACK
@@ -557,31 +596,29 @@ export function runOnRuntimeAsyncWithId<Args extends unknown[], ReturnValue>(
     const serializableResolve = createSerializable(resolve);
     const serializableReject = createSerializable(reject);
 
-    WorkletsModule.scheduleOnRuntimeWithId(
-      runtimeId,
-      createSerializable(() => {
-        'worklet';
-        try {
-          const result = worklet(...args);
-          const serializedResult = globalThis.__serializer(
-            result
-          ) as SerializableRef<ReturnValue>;
-          globalThis.__workletsModuleProxy.handlePromise(
-            resolve,
-            serializedResult
-          );
-        } catch (error) {
-          const serializedError = globalThis.__serializer(error);
-          globalThis.__workletsModuleProxy.handlePromise(
-            reject,
-            serializedError
-          );
-        }
-      }),
-      scheduleStack,
-      serializableResolve,
-      serializableReject
-    );
+    if (args.length === 0) {
+      serializableRunAsyncRuntimeJobNoArgs ??= createSerializable(
+        runAsyncRuntimeJobNoArgs
+      );
+      WorkletsModule.scheduleOnRuntimeWithId(
+        runtimeId,
+        serializableRunAsyncRuntimeJobNoArgs,
+        scheduleStack,
+        serializableResolve,
+        serializableReject,
+        createSerializable([worklet, resolve, reject])
+      );
+    } else {
+      serializableRunAsyncRuntimeJob ??= createSerializable(runAsyncRuntimeJob);
+      WorkletsModule.scheduleOnRuntimeWithId(
+        runtimeId,
+        serializableRunAsyncRuntimeJob,
+        scheduleStack,
+        serializableResolve,
+        serializableReject,
+        createSerializable([worklet, args, resolve, reject])
+      );
+    }
   });
 }
 

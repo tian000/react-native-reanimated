@@ -248,6 +248,34 @@ class NativeSerializer {
     return nullptr;
   }
 
+  static bool isCacheableValueType(Serializable::ValueType type) noexcept {
+    switch (type) {
+      case Serializable::ValueType::ObjectType:
+      case Serializable::ValueType::ArrayType:
+      case Serializable::ValueType::WorkletType:
+      case Serializable::ValueType::ArrayBufferType:
+      case Serializable::ValueType::HostObjectType:
+      case Serializable::ValueType::MapType:
+      case Serializable::ValueType::SetType:
+      case Serializable::ValueType::RegExpType:
+      case Serializable::ValueType::ErrorType:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  void cacheIfPure(
+      const jsi::Value &val,
+      const std::shared_ptr<Serializable> &serialized,
+      bool prevHoldsRemoteFunction) {
+    if (hasMappingEntries_ && serialized != nullptr && holdsRemoteFunction_ == prevHoldsRemoteFunction &&
+        isCacheableValueType(serialized->valueType())) {
+      auto ref = SerializableJSRef::newNativeStateObject(rt_, serialized);
+      getWeakMapSet().callWithThis(rt_, *mappingEntriesObj_, val, std::move(ref));
+    }
+  }
+
   std::shared_ptr<ArenaSerializable> makeArenaRoot(bool shouldPersistRemote) {
     if (shouldPersistRemote) {
       return std::make_shared<RetainingSerializable<ArenaSerializable>>(rt_);
@@ -255,7 +283,8 @@ class NativeSerializer {
     return std::make_shared<ArenaSerializable>();
   }
 
-  std::shared_ptr<Serializable> serializeValue(const jsi::Value &val, bool shouldPersistRemote, int depth) {
+  std::shared_ptr<Serializable>
+  serializeValue(const jsi::Value &val, bool shouldPersistRemote, int depth, bool skipCacheLookup = false) {
     // Primitives: zero JS calls, pure C++
     if (val.isNumber()) {
       return std::make_shared<SerializableScalar>(val.getNumber());
@@ -300,7 +329,7 @@ class NativeSerializer {
     auto obj = val.getObject(rt_);
 
     // For nested objects (depth > 0), check serializableMappingEntries and NativeState<SerializableJSRef>
-    if (depth > 0) {
+    if (depth > 0 && !skipCacheLookup) {
       if (auto cached = tryLookupCache(obj, val, shouldPersistRemote, depth)) {
         return cached;
       }
@@ -506,8 +535,22 @@ class NativeSerializer {
     const size_t len = arr.size(rt_);
     ArenaVector<ArenaNode> elements(arena.allocator<ArenaNode>());
     elements.reserve(len);
+    const bool cacheTopLevelElements = (depth == 0 && hasMappingEntries_ && len <= 8);
     for (size_t i = 0; i < len; ++i) {
-      elements.push_back(encodeValueIntoArena(arena, arr.getValueAtIndex(rt_, i), shouldPersistRemote, depth + 1));
+      auto elemVal = arr.getValueAtIndex(rt_, i);
+      if (cacheTopLevelElements && elemVal.isObject()) {
+        auto elemObj = elemVal.getObject(rt_);
+        if (auto cached = tryLookupCache(elemObj, elemVal, shouldPersistRemote, depth + 1)) {
+          elements.push_back(ArenaNode::makeExternal(arena.addExternal(std::move(cached))));
+          continue;
+        }
+        const bool prevHolds = holdsRemoteFunction_;
+        auto serialized = serializeValue(elemVal, shouldPersistRemote, depth + 1, /*skipCacheLookup=*/true);
+        cacheIfPure(elemVal, serialized, prevHolds);
+        elements.push_back(ArenaNode::makeExternal(arena.addExternal(std::move(serialized))));
+        continue;
+      }
+      elements.push_back(encodeValueIntoArena(arena, elemVal, shouldPersistRemote, depth + 1));
     }
     return ArenaNode::makeArray(arena.addArray(std::move(elements)));
   }
@@ -626,6 +669,7 @@ class NativeSerializer {
       }
     }
 
+    const bool prevHolds = holdsRemoteFunction_;
     auto propNames = obj.getPropertyNames(rt_);
     const size_t size = propNames.size(rt_);
     std::vector<std::pair<std::string, std::shared_ptr<Serializable>>> data;
@@ -644,6 +688,11 @@ class NativeSerializer {
         data.emplace_back(std::move(keyUtf8), serializeInitData(initDataVal, depth + 1));
         continue;
       }
+      if (keyUtf8 == "__closure") {
+        auto closureVal = obj.getProperty(rt_, key);
+        data.emplace_back(std::move(keyUtf8), serializeClosure(closureVal, shouldPersistRemote, depth + 1));
+        continue;
+      }
       auto propVal = obj.getProperty(rt_, key);
       data.emplace_back(std::move(keyUtf8), serializeValue(propVal, shouldPersistRemote, depth + 1));
     }
@@ -657,10 +706,96 @@ class NativeSerializer {
       }
     }
 
+    std::shared_ptr<Serializable> result;
     if (hostIdentity_.isRNRuntime() || isBundleModeEnabled_) {
-      return std::make_shared<RetainingSerializable<SerializableWorklet>>(rt_, std::move(data));
+      result = std::make_shared<RetainingSerializable<SerializableWorklet>>(rt_, std::move(data));
+    } else {
+      result = std::make_shared<SerializableWorklet>(std::move(data));
     }
-    return std::make_shared<SerializableWorklet>(std::move(data));
+    if (depth > 0) {
+      cacheIfPure(val, result, prevHolds);
+    }
+    return result;
+  }
+
+  std::shared_ptr<Serializable>
+  serializeClosure(const jsi::Value &closureVal, bool shouldPersistRemote, int depth) {
+    if (!closureVal.isObject()) {
+      return serializeValue(closureVal, shouldPersistRemote, depth);
+    }
+    auto closureObj = closureVal.getObject(rt_);
+    if (auto cached = tryLookupCache(closureObj, closureVal, shouldPersistRemote, depth)) {
+      return cached;
+    }
+    if (closureObj.isArray(rt_)) {
+      const bool prevClosureHolds = holdsRemoteFunction_;
+      auto arena = makeArenaRoot(shouldPersistRemote);
+      auto arr = closureObj.getArray(rt_);
+      const size_t len = arr.size(rt_);
+      ArenaVector<ArenaNode> elements(arena->allocator<ArenaNode>());
+      elements.reserve(len);
+      for (size_t i = 0; i < len; ++i) {
+        auto elemVal = arr.getValueAtIndex(rt_, i);
+        if (hasMappingEntries_ && elemVal.isObject()) {
+          auto elemObj = elemVal.getObject(rt_);
+          if (auto cached = tryLookupCache(elemObj, elemVal, shouldPersistRemote, depth + 1)) {
+            elements.push_back(ArenaNode::makeExternal(arena->addExternal(std::move(cached))));
+            continue;
+          }
+          const bool prevHolds = holdsRemoteFunction_;
+          auto serialized = serializeValue(elemVal, shouldPersistRemote, depth + 1, /*skipCacheLookup=*/true);
+          cacheIfPure(elemVal, serialized, prevHolds);
+          elements.push_back(ArenaNode::makeExternal(arena->addExternal(std::move(serialized))));
+          continue;
+        }
+        elements.push_back(encodeValueIntoArena(*arena, elemVal, shouldPersistRemote, depth + 1));
+      }
+      arena->setRoot(ArenaNode::makeArray(arena->addArray(std::move(elements))), Serializable::ValueType::ArrayType);
+      cacheIfPure(closureVal, arena, prevClosureHolds);
+      return arena;
+    }
+    auto proto = getPrototypeOf(closureVal);
+    if (!isPlainJSObject(proto)) {
+      return serializeValue(closureVal, shouldPersistRemote, depth, /*skipCacheLookup=*/true);
+    }
+
+    const bool prevClosureHolds = holdsRemoteFunction_;
+    auto arena = makeArenaRoot(shouldPersistRemote);
+    auto propNames = closureObj.getPropertyNames(rt_);
+    const size_t size = propNames.size(rt_);
+    ArenaVector<ArenaObjectEntry> entries(arena->allocator<ArenaObjectEntry>());
+    entries.reserve(size);
+
+    for (size_t i = 0; i < size; ++i) {
+      auto key = propNames.getValueAtIndex(rt_, i).asString(rt_);
+      auto keyUtf8 = key.utf8(rt_);
+      auto propVal = closureObj.getProperty(rt_, key);
+      ArenaNode childNode;
+      if (hasMappingEntries_ && propVal.isObject()) {
+        auto propObj = propVal.getObject(rt_);
+        if (auto cached = tryLookupCache(propObj, propVal, shouldPersistRemote, depth + 1)) {
+          childNode = ArenaNode::makeExternal(arena->addExternal(std::move(cached)));
+        } else {
+          const bool prevHolds = holdsRemoteFunction_;
+          auto serialized = serializeValue(propVal, shouldPersistRemote, depth + 1, /*skipCacheLookup=*/true);
+          cacheIfPure(propVal, serialized, prevHolds);
+          childNode = ArenaNode::makeExternal(arena->addExternal(std::move(serialized)));
+        }
+      } else {
+        childNode = encodeValueIntoArena(*arena, propVal, shouldPersistRemote, depth + 1);
+      }
+      entries.push_back(ArenaObjectEntry{arena->makeString(keyUtf8), childNode});
+    }
+
+    int32_t nativeStateIndex = -1;
+    if (closureObj.hasNativeState(rt_)) {
+      nativeStateIndex = arena->addNativeState(closureObj.getNativeState(rt_));
+    }
+    arena->setRoot(
+        ArenaNode::makeObject(arena->addObject(std::move(entries), nativeStateIndex)),
+        Serializable::ValueType::ObjectType);
+    cacheIfPure(closureVal, arena, prevClosureHolds);
+    return arena;
   }
 
   std::shared_ptr<Serializable> serializeInitData(const jsi::Value &initDataVal, int depth) {
@@ -672,12 +807,9 @@ class NativeSerializer {
       return cached;
     }
     const bool prevHolds = holdsRemoteFunction_;
-    auto serialized = serializeValue(initDataVal, true, depth);
+    auto serialized = serializeValue(initDataVal, true, depth, /*skipCacheLookup=*/true);
     // Cache __initData so subsequent closures of the same worklet reuse it
-    if (hasMappingEntries_ && holdsRemoteFunction_ == prevHolds && serialized != nullptr) {
-      auto ref = SerializableJSRef::newNativeStateObject(rt_, serialized);
-      getWeakMapSet().callWithThis(rt_, *mappingEntriesObj_, initDataVal, std::move(ref));
-    }
+    cacheIfPure(initDataVal, serialized, prevHolds);
     return serialized;
   }
 

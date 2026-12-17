@@ -3,6 +3,7 @@
 #include <worklets/NativeModules/JSIWorkletsModuleProxy.h>
 #include <worklets/Networking/NetworkingInstaller.h>
 #include <worklets/SharedItems/Serializable/ArenaSerializable.h>
+#include <worklets/SharedItems/Serializable/PropNameCache.h>
 #include <worklets/Tools/FeatureFlags.h>
 #include <worklets/Tools/JSLogger.h>
 #include <worklets/Tools/WorkletsJSIUtils.h>
@@ -121,6 +122,13 @@ WorkletRuntime::~WorkletRuntime() {
     queue_->abortPending(abortToken());
     queue_.reset();
   }
+  if (bundleCodeCache_) {
+    bundleCodeCache_->clearWhileAlive();
+    bundleCodeCache_.reset();
+  }
+  if (runtime_) {
+    PropNameCache::clearForRuntime(*runtime_);
+  }
 }
 
 void WorkletRuntime::abort() {
@@ -205,6 +213,9 @@ void WorkletRuntime::bundleModeInit(
   rt.global().setProperty(rt, "_WORKLETS_SOURCE_URL", jsi::String::createFromUtf8(rt, sourceUrl));
 
   ScriptLoader::loadScript(rt, script, sourceUrl);
+
+  const auto *identity = findRuntimeIdentity(rt);
+  bundleCodeCache_ = installBundleCodeCache(rt, identity ? *identity : RuntimeIdentity{});
 }
 
 void WorkletRuntime::legacyModeInit(const std::shared_ptr<UnpackerLoader> &unpackerLoader) {
@@ -222,6 +233,25 @@ void WorkletRuntime::schedule(jsi::Function &&function) const {
 void WorkletRuntime::schedule(std::shared_ptr<SerializableWorklet> worklet, std::shared_ptr<void> dropGuard) const {
   scheduleImpl([worklet = std::move(worklet), dropGuard = std::move(dropGuard)](const WorkletRuntime &workletRuntime) {
     workletRuntime.runSyncImpl<MicrotaskCheckpoint::Run>(worklet);
+  });
+}
+
+void WorkletRuntime::schedule(
+    std::shared_ptr<Serializable> worklet,
+    std::shared_ptr<Serializable> args,
+    std::shared_ptr<void> dropGuard) const {
+  scheduleImpl([worklet = std::move(worklet),
+                args = std::move(args),
+                dropGuard = std::move(dropGuard)](const WorkletRuntime &workletRuntime) {
+    workletRuntime.runSyncImpl<MicrotaskCheckpoint::Run>([&](jsi::Runtime &rt) {
+      auto function = worklet->toJSValue(rt).getObject(rt).getFunction(rt);
+      if (args) {
+        const auto jsArgs = toJSIValueArray(rt, args);
+        workletRuntime.invoke(rt, function, NoScheduleStack{}, jsArgs.data(), jsArgs.size());
+      } else {
+        workletRuntime.invoke(rt, function, NoScheduleStack{});
+      }
+    });
   });
 }
 
@@ -258,6 +288,28 @@ void WorkletRuntime::scheduleWithStack(
 }
 
 void WorkletRuntime::scheduleWithStack(
+    std::shared_ptr<Serializable> worklet,
+    std::shared_ptr<Serializable> args,
+    std::optional<std::string> scheduleStack,
+    std::shared_ptr<void> dropGuard) const {
+  scheduleImpl([worklet = std::move(worklet),
+                args = std::move(args),
+                scheduleStack = std::move(scheduleStack),
+                dropGuard = std::move(dropGuard)](const WorkletRuntime &workletRuntime) {
+    workletRuntime.runSyncImpl<MicrotaskCheckpoint::Run>([&](jsi::Runtime &rt) {
+      auto function = worklet->toJSValue(rt).getObject(rt).getFunction(rt);
+      const RequestedScheduleStack stackCtx{scheduleStack};
+      if (args) {
+        const auto jsArgs = toJSIValueArray(rt, args);
+        workletRuntime.invoke(rt, function, stackCtx, jsArgs.data(), jsArgs.size());
+      } else {
+        workletRuntime.invoke(rt, function, stackCtx);
+      }
+    });
+  });
+}
+
+void WorkletRuntime::scheduleWithStack(
     std::shared_ptr<SerializableArray> serializableArrayOfWorklets,
     std::shared_ptr<SerializableArray> serializableArrayOfArguments,
     std::vector<std::optional<std::string>> scheduleStacks) const {
@@ -288,6 +340,59 @@ void WorkletRuntime::scheduleWithStack(
 void WorkletRuntime::schedule(std::function<void(jsi::Runtime &)> job) const {
   scheduleImpl([job = std::move(job)](const WorkletRuntime &workletRuntime) {
     workletRuntime.runSyncImpl<MicrotaskCheckpoint::Run>(job);
+  });
+}
+
+SyncReturnValue WorkletRuntime::runSyncAndDrainMicrotasksDirect(
+    const std::shared_ptr<Serializable> &callable,
+    const std::shared_ptr<Serializable> &args
+#ifndef NDEBUG
+    ,
+    const std::optional<std::string> &scheduleStack
+#endif // NDEBUG
+) const {
+  auto lock = acquireRuntimeLock();
+  return invokeWithMicrotaskCheckpointPolicyImpl<MicrotaskCheckpoint::Run>([&]() -> SyncReturnValue {
+    jsi::Runtime &rt = getJSIRuntime();
+    auto function = callable->toJSValue(rt).getObject(rt).getFunction(rt);
+#ifndef NDEBUG
+    const RequestedScheduleStack stackCtx{scheduleStack};
+#else
+    const NoScheduleStack stackCtx{};
+#endif // NDEBUG
+    jsi::Value result;
+    if (args) {
+      const auto jsArgs = toJSIValueArray(rt, args);
+      result = invoke(rt, function, stackCtx, jsArgs.data(), jsArgs.size());
+    } else {
+      result = invoke(rt, function, stackCtx);
+    }
+
+    if (result.isUndefined()) {
+      return std::monostate{};
+    }
+    if (result.isNull()) {
+      return nullptr;
+    }
+    if (result.isBool()) {
+      return result.getBool();
+    }
+    if (result.isNumber()) {
+      return result.getNumber();
+    }
+
+#ifndef NDEBUG
+    try {
+      auto serialized = rt.global().getPropertyAsFunction(rt, "__serializer").call(rt, result);
+      return extractSerializableOrThrow(rt, serialized);
+    } catch (jsi::JSError &e) {
+      JSLogger::handleJSError(jsScheduler_, rt, name_, e, scheduleStack);
+      return std::monostate{};
+    }
+#else
+    auto serialized = rt.global().getPropertyAsFunction(rt, "__serializer").call(rt, result);
+    return extractSerializableOrThrow(rt, serialized);
+#endif // NDEBUG
   });
 }
 

@@ -54,12 +54,14 @@ export function installShareableGuestUnpacker() {
       worklet: WorkletFunction,
       ...args: unknown[]
     ) => {
-      const serializedWorklet = serializer(() => {
-        'worklet';
-        'limit-init-data-hoisting';
-        return globalThis.__serializer(worklet(...args));
-      });
-      return proxy.runOnRuntimeSyncWithId(hostId, serializedWorklet);
+      return proxy.runOnRuntimeSyncWithId(
+        hostId,
+        serializer(worklet),
+        undefined,
+        args.length > 0
+          ? (serializer(args) as SerializableRef<unknown[]>)
+          : undefined
+      );
     }) as typeof BundleRunOnRuntimeSyncWithId;
 
     scheduleOnRuntimeFromId = ((
@@ -69,11 +71,13 @@ export function installShareableGuestUnpacker() {
     ) => {
       proxy.scheduleOnRuntimeWithId(
         hostId,
-        serializer(() => {
-          'worklet';
-          'limit-init-data-hoisting';
-          return globalThis.__serializer(worklet(...args));
-        })
+        serializer(worklet),
+        undefined,
+        undefined,
+        undefined,
+        args.length > 0
+          ? (serializer(args) as SerializableRef<unknown[]>)
+          : undefined
       );
     }) as typeof BundleScheduleOnRuntimeWithId;
 
