@@ -2,6 +2,7 @@
 #include <jsi/jsi.h>
 #include <worklets/NativeModules/JSIWorkletsModuleProxy.h>
 #include <worklets/Networking/NetworkingInstaller.h>
+#include <worklets/SharedItems/Serializable/PropNameCache.h>
 #include <worklets/Tools/FeatureFlags.h>
 #include <worklets/Tools/JSLogger.h>
 #include <worklets/Tools/WorkletsJSIUtils.h>
@@ -119,6 +120,9 @@ WorkletRuntime::~WorkletRuntime() {
   if (queue_) {
     queue_->abortPending(abortToken());
     queue_.reset();
+  }
+  if (runtime_) {
+    PropNameCache::clearForRuntime(*runtime_);
   }
 }
 
