@@ -64,21 +64,21 @@ std::shared_ptr<Serializable> extractSerializable(
     case Serializable::ValueType::WorkletType:
       return extractSerializableOrThrow<SerializableWorklet>(rt, value, errorMessage);
     case Serializable::ValueType::UndefinedType:
-      return extractSerializableOrThrow<SerializableScalar>(rt, value, errorMessage);
     case Serializable::ValueType::NullType:
-      return extractSerializableOrThrow<SerializableScalar>(rt, value, errorMessage);
     case Serializable::ValueType::BooleanType:
-      return extractSerializableOrThrow<SerializableScalar>(rt, value, errorMessage);
     case Serializable::ValueType::NumberType:
-      return extractSerializableOrThrow<SerializableScalar>(rt, value, errorMessage);
+    case Serializable::ValueType::StringType:
+    case Serializable::ValueType::ObjectType:
+    case Serializable::ValueType::ArrayType:
+    case Serializable::ValueType::ArrayBufferType: {
+      auto serializable = extractSerializableOrThrow(rt, value, errorMessage);
+      if (serializable->valueType() != expectedType) {
+        throw std::runtime_error(errorMessage);
+      }
+      return serializable;
+    }
     case Serializable::ValueType::BigIntType:
       return extractSerializableOrThrow<SerializableBigInt>(rt, value, errorMessage);
-    case Serializable::ValueType::StringType:
-      return extractSerializableOrThrow<SerializableString>(rt, value, errorMessage);
-    case Serializable::ValueType::ObjectType:
-      return extractSerializableOrThrow<SerializableObject>(rt, value, errorMessage);
-    case Serializable::ValueType::ArrayType:
-      return extractSerializableOrThrow<SerializableArray>(rt, value, errorMessage);
     case Serializable::ValueType::MapType:
       return extractSerializableOrThrow<SerializableMap>(rt, value, errorMessage);
     case Serializable::ValueType::SetType:
@@ -91,8 +91,6 @@ std::shared_ptr<Serializable> extractSerializable(
       return extractSerializableOrThrow<SerializableHostObject>(rt, value, errorMessage);
     case Serializable::ValueType::HostFunctionType:
       return extractSerializableOrThrow<SerializableHostFunction>(rt, value, errorMessage);
-    case Serializable::ValueType::ArrayBufferType:
-      return extractSerializableOrThrow<SerializableArrayBuffer>(rt, value, errorMessage);
     case Serializable::ValueType::TurboModuleLikeType:
       return extractSerializableOrThrow<SerializableTurboModuleLike>(rt, value, errorMessage);
     case Serializable::ValueType::ImportType:

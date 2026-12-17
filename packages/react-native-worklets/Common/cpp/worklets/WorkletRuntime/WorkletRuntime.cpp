@@ -2,6 +2,7 @@
 #include <jsi/jsi.h>
 #include <worklets/NativeModules/JSIWorkletsModuleProxy.h>
 #include <worklets/Networking/NetworkingInstaller.h>
+#include <worklets/SharedItems/Serializable/ArenaSerializable.h>
 #include <worklets/Tools/FeatureFlags.h>
 #include <worklets/Tools/JSLogger.h>
 #include <worklets/Tools/WorkletsJSIUtils.h>
@@ -237,8 +238,7 @@ void WorkletRuntime::schedule(
           react_native_assert(worklets.size() == argumentArrays.size());
           for (size_t i = 0; i < worklets.size(); i++) {
             const auto worklet = std::static_pointer_cast<SerializableWorklet>(worklets[i]);
-            const auto argumentArray = std::static_pointer_cast<SerializableArray>(argumentArrays[i]);
-            const auto args = argumentArray->getJSIValueArr(rt);
+            const auto args = toJSIValueArray(rt, argumentArrays[i]);
             workletRuntime.runSyncImpl(worklet, args.data(), args.size());
           }
         });
@@ -276,8 +276,7 @@ void WorkletRuntime::scheduleWithStack(
       react_native_assert(worklets.size() == argumentArrays.size());
       for (size_t i = 0; i < worklets.size(); i++) {
         const auto worklet = std::static_pointer_cast<SerializableWorklet>(worklets[i]);
-        const auto argumentArray = std::static_pointer_cast<SerializableArray>(argumentArrays[i]);
-        const auto args = argumentArray->getJSIValueArr(rt);
+        const auto args = toJSIValueArray(rt, argumentArrays[i]);
         workletRuntime.runSyncImpl<MicrotaskCheckpoint::Skip, jsi::Value, ScheduleStack::Requested>(
             worklet, scheduleStacks[i], args.data(), args.size());
       }

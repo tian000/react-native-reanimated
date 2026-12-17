@@ -1,4 +1,5 @@
 #include <jsi/jsi.h>
+#include <worklets/SharedItems/Serializable/ArenaSerializable.h>
 #include <worklets/SharedItems/Serializable/NativeSerializer.h>
 #include <worklets/SharedItems/Serializable/RetainingSerializable.h>
 #include <worklets/SharedItems/Serializable/Serializable.h>
@@ -247,6 +248,13 @@ class NativeSerializer {
     return nullptr;
   }
 
+  std::shared_ptr<ArenaSerializable> makeArenaRoot(bool shouldPersistRemote) {
+    if (shouldPersistRemote) {
+      return std::make_shared<RetainingSerializable<ArenaSerializable>>(rt_);
+    }
+    return std::make_shared<ArenaSerializable>();
+  }
+
   std::shared_ptr<Serializable> serializeValue(const jsi::Value &val, bool shouldPersistRemote, int depth) {
     // Primitives: zero JS calls, pure C++
     if (val.isNumber()) {
@@ -298,19 +306,12 @@ class NativeSerializer {
       }
     }
 
-    // 1. Array
+    // 1. Array -> root-owned ArenaSerializable
     if (obj.isArray(rt_)) {
-      auto arr = obj.getArray(rt_);
-      const size_t len = arr.size(rt_);
-      std::vector<std::shared_ptr<Serializable>> elements;
-      elements.reserve(len);
-      for (size_t i = 0; i < len; ++i) {
-        elements.push_back(serializeValue(arr.getValueAtIndex(rt_, i), shouldPersistRemote, depth + 1));
-      }
-      if (shouldPersistRemote) {
-        return std::make_shared<RetainingSerializable<SerializableArray>>(rt_, std::move(elements));
-      }
-      return std::make_shared<SerializableArray>(std::move(elements));
+      auto arena = makeArenaRoot(shouldPersistRemote);
+      auto rootNode = encodeArrayIntoArena(*arena, obj.getArray(rt_), shouldPersistRemote, depth);
+      arena->setRoot(rootNode, Serializable::ValueType::ArrayType);
+      return arena;
     }
 
     // 2. Function (Import, RemoteFunction, Worklet, HostFunction, JS function)
@@ -323,17 +324,23 @@ class NativeSerializer {
       return std::make_shared<SerializableHostObject>(rt_, obj.getHostObject(rt_));
     }
 
-    // 4. ArrayBuffer
+    // 4. ArrayBuffer -> root-owned ArenaSerializable
     if (obj.isArrayBuffer(rt_)) {
-      return std::make_shared<SerializableArrayBuffer>(rt_, obj.getArrayBuffer(rt_));
+      auto arena = makeArenaRoot(false);
+      auto rootNode = encodeArrayBufferIntoArena(*arena, obj.getArrayBuffer(rt_));
+      arena->setRoot(rootNode, Serializable::ValueType::ArrayBufferType);
+      return arena;
     }
 
     // 5. Prototype-based dispatch
     auto proto = getPrototypeOf(val);
 
-    // 5a. Plain JS Object (most common case)
+    // 5a. Plain JS Object (most common case) -> root-owned ArenaSerializable
     if (isPlainJSObject(proto)) {
-      return serializePlainObject(obj, shouldPersistRemote, depth);
+      auto arena = makeArenaRoot(shouldPersistRemote);
+      auto rootNode = encodePlainObjectIntoArena(*arena, obj, shouldPersistRemote, depth);
+      arena->setRoot(rootNode, Serializable::ValueType::ObjectType);
+      return arena;
     }
 
     // 5b. TurboModuleLike (prototype is a HostObject): delegate to JS fallback
@@ -353,52 +360,217 @@ class NativeSerializer {
 
     // 5e. RegExp
     if (obj.instanceOf(rt_, getRegExpCtor())) {
-      auto source = obj.getProperty(rt_, "source").asString(rt_).utf8(rt_);
-      auto flags = obj.getProperty(rt_, "flags").asString(rt_).utf8(rt_);
-      return std::make_shared<SerializableRegExp>(source, flags);
+      return serializeRegExp(obj);
     }
 
     // 5f. Error
     if (obj.instanceOf(rt_, getErrorCtor())) {
-      auto nameVal = obj.getProperty(rt_, "name");
-      auto msgVal = obj.getProperty(rt_, "message");
-      auto stackVal = obj.getProperty(rt_, "stack");
-      std::string name = nameVal.isString() ? nameVal.getString(rt_).utf8(rt_) : "Error";
-      std::string message = msgVal.isString() ? msgVal.getString(rt_).utf8(rt_) : "";
-      std::optional<std::string> stack;
-      if (stackVal.isString()) {
-        stack = stackVal.getString(rt_).utf8(rt_);
-      }
-      return std::make_shared<SerializableError>(name, message, stack);
+      return serializeError(obj);
     }
 
-    // 5g. ArrayBufferView (TypedArrays & DataView)
+    // 5g. ArrayBufferView (TypedArrays & DataView) -> root-owned ArenaSerializable
     if (isArrayBufferView(val)) {
-      return serializeArrayBufferView(obj);
+      auto arena = makeArenaRoot(false);
+      auto rootNode = encodeArrayBufferViewIntoArena(*arena, obj);
+      arena->setRoot(rootNode, Serializable::ValueType::ArrayBufferType);
+      return arena;
     }
 
     // 5h. Custom serializables / unsupported types: delegate to JS fallback
     return serializeViaFallback(val, shouldPersistRemote, depth);
   }
 
-  std::shared_ptr<Serializable> serializePlainObject(const jsi::Object &obj, bool shouldPersistRemote, int depth) {
+  ArenaNode encodeValueIntoArena(
+      ArenaSerializable &arena,
+      const jsi::Value &val,
+      bool shouldPersistRemote,
+      int depth) {
+    // Primitives: zero heap allocations, zero shared_ptr
+    if (val.isNumber()) {
+      return ArenaNode::makeNumber(val.getNumber());
+    }
+    if (val.isString()) {
+      return ArenaNode::makeString(arena.addString(val.getString(rt_).utf8(rt_)));
+    }
+    if (val.isBool()) {
+      return ArenaNode::makeBoolean(val.getBool());
+    }
+    if (val.isUndefined()) {
+      return ArenaNode::makeUndefined();
+    }
+    if (val.isNull()) {
+      return ArenaNode::makeNull();
+    }
+    if (val.isBigInt()) {
+      return ArenaNode::makeExternal(arena.addExternal(std::make_shared<SerializableBigInt>(rt_, val.getBigInt(rt_))));
+    }
+    if (val.isSymbol()) {
+      return ArenaNode::makeString(arena.addString(val.getSymbol(rt_).toString(rt_)));
+    }
+
+    // Object / Function
+    if (depth >= kMaxSerializationDepth) {
+      throw jsi::JSError(
+          rt_, "[Worklets] Trying to convert a cyclic object to a serializable. This is not supported.");
+    }
+
+    DeepAncestorGuard cycleGuard;
+    if (depth >= kCycleDepthThreshold) {
+      for (const auto &ancestor : deepAncestors_) {
+        if (jsi::Value::strictEquals(rt_, ancestor, val)) {
+          throw jsi::JSError(
+              rt_, "[Worklets] Trying to convert a cyclic object to a serializable. This is not supported.");
+        }
+      }
+      deepAncestors_.emplace_back(rt_, val);
+      cycleGuard.ancestors = &deepAncestors_;
+    }
+
+    auto obj = val.getObject(rt_);
+
+    // Check serializableMappingEntries and NativeState<SerializableJSRef>
+    if (depth > 0) {
+      if (auto cached = tryLookupCache(obj, val, shouldPersistRemote, depth)) {
+        return ArenaNode::makeExternal(arena.addExternal(std::move(cached)));
+      }
+    }
+
+    // 1. Nested Array -> encoded directly in the same root arena
+    if (obj.isArray(rt_)) {
+      return encodeArrayIntoArena(arena, obj.getArray(rt_), shouldPersistRemote, depth);
+    }
+
+    // 2. Function -> escape-hatch External node
+    if (obj.isFunction(rt_)) {
+      return ArenaNode::makeExternal(arena.addExternal(serializeFunction(obj, val, shouldPersistRemote, depth)));
+    }
+
+    // 3. HostObject -> escape-hatch External node
+    if (obj.isHostObject(rt_)) {
+      return ArenaNode::makeExternal(
+          arena.addExternal(std::make_shared<SerializableHostObject>(rt_, obj.getHostObject(rt_))));
+    }
+
+    // 4. Nested ArrayBuffer -> encoded directly in the same root arena
+    if (obj.isArrayBuffer(rt_)) {
+      return encodeArrayBufferIntoArena(arena, obj.getArrayBuffer(rt_));
+    }
+
+    // 5. Prototype-based dispatch
+    auto proto = getPrototypeOf(val);
+
+    // 5a. Nested Plain JS Object -> encoded directly in the same root arena
+    if (isPlainJSObject(proto)) {
+      return encodePlainObjectIntoArena(arena, obj, shouldPersistRemote, depth);
+    }
+
+    // 5b. TurboModuleLike -> escape-hatch External node
+    if (proto.isObject() && proto.getObject(rt_).isHostObject(rt_)) {
+      return ArenaNode::makeExternal(arena.addExternal(serializeViaFallback(val, shouldPersistRemote, depth)));
+    }
+
+    // 5c. Set -> escape-hatch External node
+    if (obj.instanceOf(rt_, getSetCtor())) {
+      return ArenaNode::makeExternal(arena.addExternal(serializeSet(obj, depth)));
+    }
+
+    // 5d. Map -> escape-hatch External node
+    if (obj.instanceOf(rt_, getMapCtor())) {
+      return ArenaNode::makeExternal(arena.addExternal(serializeMap(obj, depth)));
+    }
+
+    // 5e. RegExp -> escape-hatch External node
+    if (obj.instanceOf(rt_, getRegExpCtor())) {
+      return ArenaNode::makeExternal(arena.addExternal(serializeRegExp(obj)));
+    }
+
+    // 5f. Error -> escape-hatch External node
+    if (obj.instanceOf(rt_, getErrorCtor())) {
+      return ArenaNode::makeExternal(arena.addExternal(serializeError(obj)));
+    }
+
+    // 5g. ArrayBufferView -> encoded directly in the same root arena
+    if (isArrayBufferView(val)) {
+      return encodeArrayBufferViewIntoArena(arena, obj);
+    }
+
+    // 5h. Custom serializables / unsupported types -> escape-hatch External node
+    return ArenaNode::makeExternal(arena.addExternal(serializeViaFallback(val, shouldPersistRemote, depth)));
+  }
+
+  ArenaNode encodeArrayIntoArena(
+      ArenaSerializable &arena,
+      const jsi::Array &arr,
+      bool shouldPersistRemote,
+      int depth) {
+    const size_t len = arr.size(rt_);
+    ArenaVector<ArenaNode> elements(arena.allocator<ArenaNode>());
+    elements.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+      elements.push_back(encodeValueIntoArena(arena, arr.getValueAtIndex(rt_, i), shouldPersistRemote, depth + 1));
+    }
+    return ArenaNode::makeArray(arena.addArray(std::move(elements)));
+  }
+
+  ArenaNode encodePlainObjectIntoArena(
+      ArenaSerializable &arena,
+      const jsi::Object &obj,
+      bool shouldPersistRemote,
+      int depth) {
     auto propNames = obj.getPropertyNames(rt_);
     const size_t size = propNames.size(rt_);
-    std::vector<std::pair<std::string, std::shared_ptr<Serializable>>> data;
-    data.reserve(size);
+    ArenaVector<ArenaObjectEntry> entries(arena.allocator<ArenaObjectEntry>());
+    entries.reserve(size);
     for (size_t i = 0; i < size; ++i) {
       auto key = propNames.getValueAtIndex(rt_, i).asString(rt_);
+      auto keyUtf8 = key.utf8(rt_);
       auto propVal = obj.getProperty(rt_, key);
-      data.emplace_back(key.utf8(rt_), serializeValue(propVal, shouldPersistRemote, depth + 1));
+      auto childNode = encodeValueIntoArena(arena, propVal, shouldPersistRemote, depth + 1);
+      entries.push_back(ArenaObjectEntry{arena.makeString(keyUtf8), childNode});
     }
-    std::shared_ptr<jsi::NativeState> nativeState;
+    int32_t nativeStateIndex = -1;
     if (obj.hasNativeState(rt_)) {
-      nativeState = obj.getNativeState(rt_);
+      nativeStateIndex = arena.addNativeState(obj.getNativeState(rt_));
     }
-    if (shouldPersistRemote) {
-      return std::make_shared<RetainingSerializable<SerializableObject>>(rt_, std::move(data), std::move(nativeState));
+    return ArenaNode::makeObject(arena.addObject(std::move(entries), nativeStateIndex));
+  }
+
+  ArenaNode encodeArrayBufferIntoArena(ArenaSerializable &arena, const jsi::ArrayBuffer &buffer) {
+    return ArenaNode::makeArrayBuffer(arena.addBuffer(buffer.data(rt_), buffer.size(rt_)));
+  }
+
+  ArenaNode encodeArrayBufferViewIntoArena(ArenaSerializable &arena, const jsi::Object &obj) {
+    auto ctor = obj.getPropertyAsObject(rt_, "constructor");
+    auto typeName = ctor.getProperty(rt_, "name").asString(rt_).utf8(rt_);
+    if (!isValidArrayViewName(typeName)) {
+      throw jsi::JSError(rt_, "[Worklets] Invalid array view name `" + typeName + "`.");
     }
-    return std::make_shared<SerializableObject>(std::move(data), std::move(nativeState));
+    auto buffer = obj.getPropertyAsObject(rt_, "buffer").getArrayBuffer(rt_);
+    const auto byteOffset = static_cast<size_t>(obj.getProperty(rt_, "byteOffset").asNumber());
+    const auto length = typeName == "DataView"
+        ? static_cast<size_t>(obj.getProperty(rt_, "byteLength").asNumber())
+        : static_cast<size_t>(obj.getProperty(rt_, "length").asNumber());
+    return ArenaNode::makeArrayBuffer(
+        arena.addBufferView(buffer.data(rt_), buffer.size(rt_), typeName, byteOffset, length));
+  }
+
+  std::shared_ptr<Serializable> serializeRegExp(const jsi::Object &obj) {
+    auto source = obj.getProperty(rt_, "source").asString(rt_).utf8(rt_);
+    auto flags = obj.getProperty(rt_, "flags").asString(rt_).utf8(rt_);
+    return std::make_shared<SerializableRegExp>(source, flags);
+  }
+
+  std::shared_ptr<Serializable> serializeError(const jsi::Object &obj) {
+    auto nameVal = obj.getProperty(rt_, "name");
+    auto msgVal = obj.getProperty(rt_, "message");
+    auto stackVal = obj.getProperty(rt_, "stack");
+    std::string name = nameVal.isString() ? nameVal.getString(rt_).utf8(rt_) : "Error";
+    std::string message = msgVal.isString() ? msgVal.getString(rt_).utf8(rt_) : "";
+    std::optional<std::string> stack;
+    if (stackVal.isString()) {
+      stack = stackVal.getString(rt_).utf8(rt_);
+    }
+    return std::make_shared<SerializableError>(name, message, stack);
   }
 
   std::shared_ptr<Serializable>
@@ -550,20 +722,6 @@ class NativeSerializer {
         });
     forEach.callWithThis(rt_, obj, std::move(callback));
     return std::make_shared<SerializableMap>(std::move(entries));
-  }
-
-  std::shared_ptr<Serializable> serializeArrayBufferView(const jsi::Object &obj) {
-    auto ctor = obj.getPropertyAsObject(rt_, "constructor");
-    auto typeName = ctor.getProperty(rt_, "name").asString(rt_).utf8(rt_);
-    if (!isValidArrayViewName(typeName)) {
-      throw jsi::JSError(rt_, "[Worklets] Invalid array view name `" + typeName + "`.");
-    }
-    auto buffer = obj.getPropertyAsObject(rt_, "buffer").getArrayBuffer(rt_);
-    const auto byteOffset = static_cast<size_t>(obj.getProperty(rt_, "byteOffset").asNumber());
-    const auto length = typeName == "DataView"
-        ? static_cast<size_t>(obj.getProperty(rt_, "byteLength").asNumber())
-        : static_cast<size_t>(obj.getProperty(rt_, "length").asNumber());
-    return std::make_shared<SerializableArrayBuffer>(rt_, buffer, ArrayBufferMetadata{typeName, byteOffset, length});
   }
 
   jsi::Runtime &rt_;

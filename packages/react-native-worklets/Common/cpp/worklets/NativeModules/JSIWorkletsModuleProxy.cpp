@@ -3,6 +3,7 @@
 #include <worklets/Compat/ReactNativeDebug.h>
 #include <worklets/Compat/StableApi.h>
 #include <worklets/NativeModules/JSIWorkletsModuleProxy.h>
+#include <worklets/SharedItems/Serializable/ArenaSerializable.h>
 #include <worklets/SharedItems/Serializable/CustomSerializable.h>
 #include <worklets/SharedItems/Serializable/NativeSerializer.h>
 #include <worklets/SharedItems/Serializable/Serializable.h>
@@ -185,7 +186,7 @@ jsi::Value runOnRNSync(
 
   const auto serializableArgs = argsValue.isUndefined()
       ? nullptr
-      : extractSerializableOrThrow<SerializableArray>(rt, argsValue, "[Worklets] Args must be an array.");
+      : extractSerializableArrayOrThrow(rt, argsValue, "[Worklets] Args must be an array.");
 
   std::shared_ptr<Serializable> serializedResult;
   std::optional<std::string> errorMessage;
@@ -194,7 +195,7 @@ jsi::Value runOnRNSync(
   jsScheduler->runSyncOnJS([&](jsi::Runtime &rnRuntime) {
     try {
       const auto args =
-          serializableArgs == nullptr ? std::vector<jsi::Value>{} : serializableArgs->getJSIValueArr(rnRuntime);
+          serializableArgs == nullptr ? std::vector<jsi::Value>{} : toJSIValueArray(rnRuntime, serializableArgs);
       const auto result = hostFun.has_value()
           ? (*hostFun)(rnRuntime, jsi::Value::undefined(), args.data(), args.size())
           : serializableFun->toJSValue(rnRuntime).getObject(rnRuntime).getFunction(rnRuntime).call(
@@ -588,7 +589,7 @@ jsi::Object JSIWorkletsModuleProxy::toOptimizedObject(jsi::Runtime &rt) const {
 
         auto serializableArgs = remoteArgs.isUndefined()
             ? nullptr
-            : extractSerializableOrThrow<SerializableArray>(rt, remoteArgs, "[Worklets] Args must be an array.");
+            : extractSerializableArrayOrThrow(rt, remoteArgs, "[Worklets] Args must be an array.");
 
         std::optional<std::string> scheduleStack;
         if (at<2>(args).isString()) {
@@ -605,7 +606,7 @@ jsi::Object JSIWorkletsModuleProxy::toOptimizedObject(jsi::Runtime &rt) const {
                 // fast path for remote function w/o arguments
                 unpackedFun.call(rnRuntime);
               } else {
-                const auto args = serializableArgs->getJSIValueArr(rnRuntime);
+                const auto args = toJSIValueArray(rnRuntime, serializableArgs);
                 unpackedFun.call(rnRuntime, args.data(), args.size());
               }
             });
@@ -619,7 +620,7 @@ jsi::Object JSIWorkletsModuleProxy::toOptimizedObject(jsi::Runtime &rt) const {
                     // fast path for host function w/o arguments
                     hostFun(rnRuntime, jsi::Value::undefined(), nullptr, 0);
                   } else {
-                    const auto args = serializableArgs->getJSIValueArr(rnRuntime);
+                    const auto args = toJSIValueArray(rnRuntime, serializableArgs);
                     hostFun(rnRuntime, jsi::Value::undefined(), args.data(), args.size());
                   }
                 });
