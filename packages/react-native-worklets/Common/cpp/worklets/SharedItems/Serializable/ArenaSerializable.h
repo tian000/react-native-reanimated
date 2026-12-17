@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -108,6 +109,7 @@ struct ArenaObjectEntry {
 struct ArenaObjectData {
   ArenaVector<ArenaObjectEntry> entries;
   int32_t nativeStateIndex{-1};
+  bool hasProtoKey{false};
 };
 
 struct ArenaArrayData {
@@ -130,8 +132,10 @@ struct ArenaBufferData {
  * sets, errors, regexes, bigints, cached entries) are stored via an
  * escape-hatch table of std::shared_ptr<Serializable>.
  */
-class ArenaSerializable : public Serializable {
+class ArenaSerializable : public Serializable, public std::enable_shared_from_this<ArenaSerializable> {
  public:
+  static constexpr size_t kLazyObjectKeyThreshold = 32;
+
   ArenaSerializable()
       : Serializable(ValueType::UndefinedType),
         arena_(),
@@ -143,7 +147,9 @@ class ArenaSerializable : public Serializable {
         nativeStates_(allocator<std::shared_ptr<facebook::jsi::NativeState>>()) {}
 
   // Constructor overload for RetainingSerializable<ArenaSerializable>(rt).
-  explicit ArenaSerializable(facebook::jsi::Runtime &) : ArenaSerializable() {}
+  explicit ArenaSerializable(facebook::jsi::Runtime &) : ArenaSerializable() {
+    isRetaining_ = true;
+  }
 
   ~ArenaSerializable() override = default;
 
@@ -170,7 +176,14 @@ class ArenaSerializable : public Serializable {
 
   [[nodiscard]] uint32_t addObject(ArenaVector<ArenaObjectEntry> &&entries, int32_t nativeStateIndex = -1) {
     const auto idx = static_cast<uint32_t>(objects_.size());
-    objects_.push_back(ArenaObjectData{std::move(entries), nativeStateIndex});
+    bool hasProtoKey = false;
+    for (const auto &entry : entries) {
+      if (entry.key == "__proto__") [[unlikely]] {
+        hasProtoKey = true;
+        break;
+      }
+    }
+    objects_.push_back(ArenaObjectData{std::move(entries), nativeStateIndex, hasProtoKey});
     return idx;
   }
 
@@ -213,25 +226,91 @@ class ArenaSerializable : public Serializable {
     valueType_ = rootType;
   }
 
+  [[nodiscard]] bool isRootObject(uint32_t objectIdx) const noexcept {
+    return root_.kind == ArenaNodeKind::Object && root_.payload.index == objectIdx;
+  }
+
+  [[nodiscard]] const ArenaObjectData &objectData(uint32_t objectIdx) const noexcept {
+    return objects_[objectIdx];
+  }
+
   facebook::jsi::Value toJSValue(facebook::jsi::Runtime &rt) override;
 
-  [[nodiscard]] std::vector<facebook::jsi::Value> toJSIValueArray(facebook::jsi::Runtime &rt) const;
+  [[nodiscard]] std::vector<facebook::jsi::Value> toJSIValueArray(facebook::jsi::Runtime &rt);
 
  private:
-  [[nodiscard]] facebook::jsi::Value materializeNode(facebook::jsi::Runtime &rt, const ArenaNode &node) const;
-  [[nodiscard]] facebook::jsi::Value materializeObject(facebook::jsi::Runtime &rt, const ArenaObjectData &obj) const;
+  friend class LazyArenaObjectHostObject;
+
+  [[nodiscard]] facebook::jsi::Value materializeNode(facebook::jsi::Runtime &rt, const ArenaNode &node);
+  [[nodiscard]] facebook::jsi::Value materializeObject(facebook::jsi::Runtime &rt, uint32_t objectIdx);
   [[nodiscard]] facebook::jsi::Value materializeBuffer(facebook::jsi::Runtime &rt, const ArenaBufferData &buf) const;
 
   // IMPORTANT: arena_ MUST be declared first so all arena-backed containers
   // below are destroyed before ~BumpArena() frees the underlying slabs.
   BumpArena arena_;
   ArenaNode root_{};
+  bool isRetaining_{false};
   ArenaVector<ArenaString> strings_;
   ArenaVector<ArenaArrayData> arrays_;
   ArenaVector<ArenaObjectData> objects_;
   ArenaVector<ArenaBufferData> buffers_;
   ArenaVector<std::shared_ptr<Serializable>> externals_;
   ArenaVector<std::shared_ptr<facebook::jsi::NativeState>> nativeStates_;
+};
+
+/**
+ * Lazy jsi::HostObject view over a wide (> 32 keys) plain object stored inside
+ * an immutable ArenaSerializable.
+ *
+ * - Materializing the object into a JSI runtime is O(1) (no eager key walk).
+ * - Individual property reads build an on-demand string_view -> entry index
+ *   over the arena's immutable entries and decode only the requested property.
+ * - Property writes go into a per-instance override map, preserving isolation
+ *   and leaving the shared ArenaSerializable untouched.
+ * - Unmodified root instances support O(1) pass-through re-serialization back
+ *   across runtime boundaries without re-walking their keys.
+ */
+class LazyArenaObjectHostObject : public facebook::jsi::HostObject {
+ public:
+  LazyArenaObjectHostObject(std::shared_ptr<ArenaSerializable> arena, uint32_t objectIdx) noexcept
+      : arena_(std::move(arena)), objectIdx_(objectIdx) {}
+
+  ~LazyArenaObjectHostObject() override = default;
+
+  facebook::jsi::Value get(facebook::jsi::Runtime &rt, const facebook::jsi::PropNameID &name) override;
+
+  void set(facebook::jsi::Runtime &rt, const facebook::jsi::PropNameID &name, const facebook::jsi::Value &value)
+      override;
+
+  std::vector<facebook::jsi::PropNameID> getPropertyNames(facebook::jsi::Runtime &rt) override;
+
+  [[nodiscard]] const std::shared_ptr<ArenaSerializable> &arena() const noexcept {
+    return arena_;
+  }
+
+  [[nodiscard]] uint32_t objectIdx() const noexcept {
+    return objectIdx_;
+  }
+
+  [[nodiscard]] bool hasOverrides() const noexcept {
+    return !overrides_.empty();
+  }
+
+  [[nodiscard]] bool isUnmodifiedRoot() const noexcept {
+    return !hasOverrides() && arena_ != nullptr && arena_->isRootObject(objectIdx_);
+  }
+
+ private:
+  void ensureIndex();
+
+  // IMPORTANT: arena_ MUST be declared before keyIndex_ so keyIndex_'s
+  // std::string_view keys remain valid until keyIndex_ is destroyed.
+  std::shared_ptr<ArenaSerializable> arena_;
+  uint32_t objectIdx_;
+  bool indexBuilt_{false};
+  std::unordered_map<std::string_view, uint32_t> keyIndex_;
+  std::unordered_map<std::string, facebook::jsi::Value> overrides_;
+  std::vector<std::string> addedKeys_;
 };
 
 [[nodiscard]] std::shared_ptr<Serializable> extractSerializableArrayOrThrow(

@@ -319,9 +319,19 @@ class NativeSerializer {
       return serializeFunction(obj, val, shouldPersistRemote, depth);
     }
 
-    // 3. HostObject
+    // 3. HostObject (with O(1) pass-through for unmodified root LazyArenaObjectHostObject)
     if (obj.isHostObject(rt_)) {
-      return std::make_shared<SerializableHostObject>(rt_, obj.getHostObject(rt_));
+      auto hostObj = obj.getHostObject(rt_);
+      if (auto lazyObj = std::dynamic_pointer_cast<LazyArenaObjectHostObject>(hostObj)) {
+        if (lazyObj->isUnmodifiedRoot()) {
+          return lazyObj->arena();
+        }
+        auto arena = makeArenaRoot(shouldPersistRemote);
+        auto rootNode = encodePlainObjectIntoArena(*arena, obj, shouldPersistRemote, depth);
+        arena->setRoot(rootNode, Serializable::ValueType::ObjectType);
+        return arena;
+      }
+      return std::make_shared<SerializableHostObject>(rt_, std::move(hostObj));
     }
 
     // 4. ArrayBuffer -> root-owned ArenaSerializable
@@ -445,10 +455,17 @@ class NativeSerializer {
       return ArenaNode::makeExternal(arena.addExternal(serializeFunction(obj, val, shouldPersistRemote, depth)));
     }
 
-    // 3. HostObject -> escape-hatch External node
+    // 3. HostObject -> O(1) pass-through for unmodified root LazyArenaObjectHostObject, otherwise External node
     if (obj.isHostObject(rt_)) {
+      auto hostObj = obj.getHostObject(rt_);
+      if (auto lazyObj = std::dynamic_pointer_cast<LazyArenaObjectHostObject>(hostObj)) {
+        if (lazyObj->isUnmodifiedRoot()) {
+          return ArenaNode::makeExternal(arena.addExternal(lazyObj->arena()));
+        }
+        return encodePlainObjectIntoArena(arena, obj, shouldPersistRemote, depth);
+      }
       return ArenaNode::makeExternal(
-          arena.addExternal(std::make_shared<SerializableHostObject>(rt_, obj.getHostObject(rt_))));
+          arena.addExternal(std::make_shared<SerializableHostObject>(rt_, std::move(hostObj))));
     }
 
     // 4. Nested ArrayBuffer -> encoded directly in the same root arena

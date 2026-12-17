@@ -38,7 +38,7 @@ jsi::Value ArenaSerializable::toJSValue(jsi::Runtime &rt) {
   return materializeNode(rt, root_);
 }
 
-std::vector<jsi::Value> ArenaSerializable::toJSIValueArray(jsi::Runtime &rt) const {
+std::vector<jsi::Value> ArenaSerializable::toJSIValueArray(jsi::Runtime &rt) {
   if (root_.kind != ArenaNodeKind::Array) {
     throw std::runtime_error("[Worklets] Expected ArenaSerializable root to be an array.");
   }
@@ -51,7 +51,7 @@ std::vector<jsi::Value> ArenaSerializable::toJSIValueArray(jsi::Runtime &rt) con
   return args;
 }
 
-jsi::Value ArenaSerializable::materializeNode(jsi::Runtime &rt, const ArenaNode &node) const {
+jsi::Value ArenaSerializable::materializeNode(jsi::Runtime &rt, const ArenaNode &node) {
   switch (node.kind) {
     case ArenaNodeKind::Undefined:
       return jsi::Value::undefined();
@@ -75,7 +75,7 @@ jsi::Value ArenaSerializable::materializeNode(jsi::Runtime &rt, const ArenaNode 
       return arr;
     }
     case ArenaNodeKind::Object:
-      return materializeObject(rt, objects_[node.payload.index]);
+      return materializeObject(rt, node.payload.index);
     case ArenaNodeKind::ArrayBuffer:
       return materializeBuffer(rt, buffers_[node.payload.index]);
     case ArenaNodeKind::External:
@@ -84,7 +84,16 @@ jsi::Value ArenaSerializable::materializeNode(jsi::Runtime &rt, const ArenaNode 
   return jsi::Value::undefined();
 }
 
-jsi::Value ArenaSerializable::materializeObject(jsi::Runtime &rt, const ArenaObjectData &objData) const {
+jsi::Value ArenaSerializable::materializeObject(jsi::Runtime &rt, uint32_t objectIdx) {
+  const auto &objData = objects_[objectIdx];
+  if (!isRetaining_ && objData.entries.size() > kLazyObjectKeyThreshold && objData.nativeStateIndex < 0 &&
+      !objData.hasProtoKey) {
+    if (auto self = weak_from_this().lock()) {
+      return jsi::Object::createFromHostObject(
+          rt, std::make_shared<LazyArenaObjectHostObject>(std::move(self), objectIdx));
+    }
+  }
+
   auto obj = jsi::Object(rt);
   for (const auto &entry : objData.entries) {
     if (entry.key == "__proto__") [[unlikely]] {
@@ -100,6 +109,66 @@ jsi::Value ArenaSerializable::materializeObject(jsi::Runtime &rt, const ArenaObj
     obj.setNativeState(rt, nativeStates_[static_cast<size_t>(objData.nativeStateIndex)]);
   }
   return obj;
+}
+
+void LazyArenaObjectHostObject::ensureIndex() {
+  if (indexBuilt_) [[likely]] {
+    return;
+  }
+  const auto &entries = arena_->objectData(objectIdx_).entries;
+  keyIndex_.reserve(entries.size());
+  for (uint32_t i = 0; i < static_cast<uint32_t>(entries.size()); ++i) {
+    const auto &key = entries[i].key;
+    keyIndex_[std::string_view(key.data(), key.size())] = i;
+  }
+  indexBuilt_ = true;
+}
+
+jsi::Value LazyArenaObjectHostObject::get(jsi::Runtime &rt, const jsi::PropNameID &name) {
+  const std::string key = name.utf8(rt);
+
+  if (!overrides_.empty()) {
+    if (auto it = overrides_.find(key); it != overrides_.end()) {
+      return jsi::Value(rt, it->second);
+    }
+  }
+
+  ensureIndex();
+  if (auto it = keyIndex_.find(std::string_view(key)); it != keyIndex_.end()) {
+    const auto &entry = arena_->objectData(objectIdx_).entries[it->second];
+    return arena_->materializeNode(rt, entry.value);
+  }
+
+  return jsi::Value::undefined();
+}
+
+void LazyArenaObjectHostObject::set(
+    jsi::Runtime &rt,
+    const jsi::PropNameID &name,
+    const jsi::Value &value) {
+  std::string key = name.utf8(rt);
+  if (overrides_.find(key) == overrides_.end()) {
+    ensureIndex();
+    if (keyIndex_.find(std::string_view(key)) == keyIndex_.end()) {
+      addedKeys_.push_back(key);
+    }
+  }
+  overrides_.insert_or_assign(std::move(key), jsi::Value(rt, value));
+}
+
+std::vector<jsi::PropNameID> LazyArenaObjectHostObject::getPropertyNames(jsi::Runtime &rt) {
+  const auto &entries = arena_->objectData(objectIdx_).entries;
+  std::vector<jsi::PropNameID> names;
+  names.reserve(entries.size() + addedKeys_.size());
+  for (const auto &entry : entries) {
+    names.push_back(jsi::PropNameID::forUtf8(
+        rt, reinterpret_cast<const uint8_t *>(entry.key.data()), entry.key.size()));
+  }
+  for (const auto &addedKey : addedKeys_) {
+    names.push_back(jsi::PropNameID::forUtf8(
+        rt, reinterpret_cast<const uint8_t *>(addedKey.data()), addedKey.size()));
+  }
+  return names;
 }
 
 jsi::Value ArenaSerializable::materializeBuffer(jsi::Runtime &rt, const ArenaBufferData &buf) const {
