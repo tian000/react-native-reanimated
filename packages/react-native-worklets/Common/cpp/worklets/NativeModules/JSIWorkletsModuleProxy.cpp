@@ -4,6 +4,7 @@
 #include <worklets/Compat/StableApi.h>
 #include <worklets/NativeModules/JSIWorkletsModuleProxy.h>
 #include <worklets/SharedItems/Serializable/CustomSerializable.h>
+#include <worklets/SharedItems/Serializable/NativeSerializer.h>
 #include <worklets/SharedItems/Serializable/Serializable.h>
 #include <worklets/SharedItems/Serializable/SerializableArray.h>
 #include <worklets/SharedItems/Serializable/SerializableArrayBuffer.h>
@@ -501,6 +502,32 @@ jsi::Object JSIWorkletsModuleProxy::toOptimizedObject(jsi::Runtime &rt) const {
   jsi_utils::addMethod<2>(
       rt, obj, "createSerializableWorklet", [](jsi::Runtime &rt, const jsi::Value &, const jsi::Value(&args)[2]) {
         return makeSerializableWorklet(rt, at<0>(args).getObject(rt), at<1>(args).getBool());
+      });
+
+  jsi_utils::addMethod<7>(
+      rt,
+      obj,
+      "createSerializableNative",
+      [jsScheduler = jsScheduler_,
+       isBundleModeEnabled = bundleModeConfig_.enabled,
+       hostIdentity = hostRuntimeId_ == RuntimeData::rnRuntimeId
+           ? RuntimeIdentity::forRNRuntime(rnRuntimeStatus_)
+           : RuntimeIdentity::forWorkletRuntime(runtimeManager_, hostRuntimeId_)](
+          jsi::Runtime &rt, const jsi::Value &, const jsi::Value(&args)[7]) {
+        const bool shouldPersistRemote = at<1>(args).isBool() && at<1>(args).getBool();
+        const bool isDev = at<6>(args).isBool() && at<6>(args).getBool();
+        return makeSerializableNative(
+            rt,
+            at<0>(args),
+            shouldPersistRemote,
+            at<2>(args),
+            at<3>(args),
+            at<4>(args),
+            at<5>(args),
+            isDev,
+            isBundleModeEnabled,
+            hostIdentity,
+            hostIdentity.isRNRuntime() ? jsScheduler : nullptr);
       });
 
   jsi_utils::addMethod<1>(

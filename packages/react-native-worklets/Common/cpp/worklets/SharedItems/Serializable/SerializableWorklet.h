@@ -12,6 +12,21 @@ class SerializableWorklet : public SerializableObject {
     valueType_ = ValueType::WorkletType;
   }
 
+  SerializableWorklet(
+      std::vector<std::pair<std::string, std::shared_ptr<Serializable>>> &&data,
+      std::shared_ptr<facebook::jsi::NativeState> nativeState = nullptr)
+      : SerializableObject(std::move(data), std::move(nativeState)) {
+    valueType_ = ValueType::WorkletType;
+  }
+
+  SerializableWorklet(
+      facebook::jsi::Runtime &,
+      std::vector<std::pair<std::string, std::shared_ptr<Serializable>>> &&data,
+      std::shared_ptr<facebook::jsi::NativeState> nativeState = nullptr)
+      : SerializableObject(std::move(data), std::move(nativeState)) {
+    valueType_ = ValueType::WorkletType;
+  }
+
   facebook::jsi::Value toJSValue(facebook::jsi::Runtime &rt) override;
 };
 
